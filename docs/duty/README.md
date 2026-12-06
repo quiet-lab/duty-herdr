@@ -839,11 +839,18 @@ just release-local duty-v0.9.5.1 --install --notes-file заметки.md
 1. `cargo fmt --check`, `cargo clippy --all-targets`, `just test`
    (`just check` не годится: требует Windows SDK);
 2. `cargo build --release --locked` с `HERDR_BUILD_ID=<тег>` и
-   `HERDR_BUILD_COMMIT=<sha>`;
+   `HERDR_BUILD_COMMIT=<sha>` в `target/dist`; rustc получает
+   `--remap-path-prefix` для домашнего каталога, `RUSTUP_HOME`,
+   `CARGO_HOME` (каталоги реестра, в том числе зеркала, — в
+   `/cargo/registry/src/crates.io`) и корня дерева, после сборки бинарник
+   проверяется на домашний каталог, `CARGO_HOME` и имена каталогов реестра;
 3. `latest.json` (поле `build_id` равно тегу, `protocol` из
    `src/protocol/wire.rs`, `endpoint_generation` из
    `distribution/latest.json`);
-4. пакет `duty-herdr-bin` через `makepkg` в `.local/release/<тег>/`;
+4. пакет `duty-herdr-bin` через `makepkg` (`PACKAGER=quiet-lab`)
+   в `.local/release/<тег>/`; пакет перепаковывается порядком makepkg
+   с `.BUILDINFO`, где `builddir = /build`, `startdir = /startdir`, без
+   перечня `installed`, и `.BUILDINFO` проверяется так же, как бинарник;
 5. репозиторий pacman: `repo-add`, `duty-herdr.db` и `duty-herdr.files`
    копиями обычными файлами;
 6. `gh release create <тег> --target <sha>` со всеми активами:
@@ -857,7 +864,9 @@ just release-local duty-v0.9.5.1 --install --notes-file заметки.md
 
 Ключи: `--install` после успешного выпуска ставит собранный бинарник в `~/.local/bin/herdr`,
 `--dry-run` печатает шаги без сборки и публикации (провал проверок
-становится предупреждением), `--notes-file` задаёт заметки выпуска (без
+становится предупреждением), `--build-only` выполняет шаги 1–5 без
+проверок тега и `gh` и останавливается перед `gh release` (с `--install`
+несовместим), `--notes-file` задаёт заметки выпуска (без
 него — `git log` от прошлого тега `duty-v*`). Окружение: `ZIG`,
 необязательно `CARGO_BUILD_JOBS`. GitHub Actions форка не используются.
 

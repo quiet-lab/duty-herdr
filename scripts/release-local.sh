@@ -2,30 +2,42 @@
 # Выпуск форка duty-herdr с этой станции: сборка, latest.json, пакет pacman,
 # репозиторий pacman и GitHub Release.
 #
-# Использование: scripts/release-local.sh <тег> [--install] [--dry-run] [--notes-file ФАЙЛ]
+# Использование: scripts/release-local.sh <тег> [--install] [--dry-run] [--build-only] [--notes-file ФАЙЛ]
 #   <тег>        duty-v<cargo-версия>[.N], например duty-v0.9.5 или duty-v0.9.5.1
-#   --install    после сборки поставить бинарник в ~/.local/bin/herdr
+#   --install    после выпуска поставить бинарник в ~/.local/bin/herdr
 #   --dry-run    напечатать шаги без сборки и публикации
+#   --build-only собрать всё в .local/release/<тег> и остановиться перед
+#                gh release (без проверок gh и тега); с --install несовместим
 #   --notes-file заметки выпуска; без него — git log от прошлого тега duty-v*
 #
 # Окружение: ZIG (путь к zig 0.16.0), CARGO_BUILD_JOBS (необязательно).
+#
+# Активы не содержат путей станции: rustc получает --remap-path-prefix для
+# домашнего каталога, RUSTUP_HOME, CARGO_HOME (исходники crates
+# и git-зависимостей) и корня дерева, сборка идёт в отдельный target/dist;
+# в .BUILDINFO пакета builddir и startdir заменяются на /build и /startdir,
+# перечень installed пакетов станции удаляется, PACKAGER — quiet-lab.
+# Бинарник и .BUILDINFO проверяются на домашний каталог, CARGO_HOME
+# и имена каталогов реестра.
 set -euo pipefail
 
 REPO_SLUG="quiet-lab/duty-herdr"
 
 usage() {
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
 tag=""
 install_local=0
 dry_run=0
+build_only=0
 notes_file=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --install) install_local=1 ;;
         --dry-run) dry_run=1 ;;
+        --build-only) build_only=1 ;;
         --notes-file)
             [ $# -ge 2 ] || usage
             notes_file="$2"
@@ -41,6 +53,10 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -n "$tag" ] || usage
+if [ "$build_only" -eq 1 ] && [ "$install_local" -eq 1 ]; then
+    echo "--install ставит бинарник только после выпуска: с --build-only несовместим" >&2
+    exit 2
+fi
 
 if ! [[ "$tag" =~ ^duty-v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
     echo "тег должен иметь вид duty-v<major>.<minor>.<patch>[.N]: $tag" >&2
@@ -98,8 +114,10 @@ zig_is_set() { [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; }
 echo "== проверки"
 check "дерево не чистое" tree_is_clean
 check "текущая ветвь не duty" on_duty_branch
-check "тег $tag уже существует (локально или в origin)" tag_is_free
-check "gh не авторизован (gh auth status)" gh auth status --hostname github.com
+if [ "$build_only" -eq 0 ]; then
+    check "тег $tag уже существует (локально или в origin)" tag_is_free
+    check "gh не авторизован (gh auth status)" gh auth status --hostname github.com
+fi
 check "ZIG не задан или не исполняемый" zig_is_set
 
 commit="$(git rev-parse HEAD)"
@@ -111,9 +129,75 @@ run cargo clippy --all-targets --locked
 run just test
 
 echo "== сборка $tag ($commit)"
-run env HERDR_BUILD_ID="$tag" HERDR_BUILD_COMMIT="$commit" cargo build --release --locked
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+# Перечень каталогов реестра строится по скачанным исходникам: сначала fetch.
+run cargo fetch --locked
 
-bin="$root/target/release/herdr"
+# Замены путей для rustc: при нескольких совпадениях действует последняя,
+# поэтому домашний каталог — первым, частные каталоги — после него. Каталог
+# реестра назван по адресу источника (при подмене crates-io — адрес зеркала).
+remap_flags=()
+registry_dirs=()
+add_remap() { remap_flags+=("--remap-path-prefix=$1=$2"); }
+add_remap "$HOME" "~"
+# rust-src тулчейна rustup: пути std в сообщениях паники ведут в него.
+add_remap "${RUSTUP_HOME:-$HOME/.rustup}" "/rustup"
+add_remap "$cargo_home" "/cargo"
+add_remap "$cargo_home/git/checkouts" "/cargo/git/checkouts"
+for dir in "$cargo_home"/registry/src/*/; do
+    [ -d "$dir" ] || continue
+    registry_dirs+=("$(basename "$dir")")
+    add_remap "${dir%/}" "/cargo/registry/src/crates.io"
+done
+add_remap "$root" "/build/herdr"
+
+# Флаги окружения сохраняются; CARGO_ENCODED_RUSTFLAGS разделяет флаги
+# знаком 0x1f, поэтому пробелы в путях не мешают.
+rustflags=()
+if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+    IFS=$'\x1f' read -r -a rustflags <<<"$CARGO_ENCODED_RUSTFLAGS"
+elif [ -n "${RUSTFLAGS:-}" ]; then
+    read -r -a rustflags <<<"$RUSTFLAGS"
+fi
+rustflags+=("${remap_flags[@]}")
+encoded_rustflags="$(IFS=$'\x1f'; printf '%s' "${rustflags[*]}")"
+
+# Свои RUSTFLAGS меняют хеш сборки: отдельный каталог не сбрасывает target/.
+dist_target="$root/target/dist"
+run env HERDR_BUILD_ID="$tag" HERDR_BUILD_COMMIT="$commit" \
+    CARGO_TARGET_DIR="$dist_target" CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" \
+    cargo build --release --locked
+
+bin="$dist_target/release/herdr"
+
+# Проверка актива на пути станции: домашний каталог, CARGO_HOME, имена
+# каталогов реестра (в имени — адрес источника).
+station_patterns() {
+    printf '%s\n' "$HOME" "$cargo_home"
+    if [ "${#registry_dirs[@]}" -gt 0 ]; then
+        printf '%s\n' "${registry_dirs[@]}"
+    fi
+}
+assert_no_station_paths() {
+    local what="$1" file="$2" found rc=0
+    if [ "$dry_run" -eq 1 ]; then
+        echo "[dry-run] проверка путей станции ($what): $file"
+        return 0
+    fi
+    # Код grep: 0 — найдено, 1 — чисто, 2 и выше — проверка не выполнена.
+    found="$(grep -a -o -F -f <(station_patterns) -- "$file")" || rc=$?
+    if [ "$rc" -gt 1 ] || ! [ -s "$file" ]; then
+        echo "ошибка: проверка путей станции ($what) не выполнена: $file" >&2
+        exit 1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        found="$(printf '%s\n' "$found" | sort | uniq -c)"
+        echo "ошибка: пути станции ($what):" >&2
+        printf '%s\n' "$found" >&2
+        exit 1
+    fi
+}
+assert_no_station_paths "бинарник" "$bin"
 run rm -rf "$out"
 run mkdir -p "$out/src" "$out/build"
 
@@ -184,14 +268,65 @@ run sed -i \
     "$out/build/PKGBUILD"
 # SRCDEST с готовым файлом: makepkg его не скачивает.
 run env -C "$out/build" SRCDEST="$out/src" PKGDEST="$out" BUILDDIR="$out/build/work" \
-    makepkg --force --nodeps --nocheck
+    PACKAGER="quiet-lab" makepkg --force --nodeps --nocheck
 pkg="duty-herdr-bin-$pkgver-$pkgrel-x86_64.pkg.tar.zst"
+
+# makepkg пишет в .BUILDINFO builddir и startdir (пути станции) и installed
+# (пакеты станции). Пакет перепаковывается по порядку create_package makepkg:
+# то же время файлов, .MTREE и архив с владельцем root, сжатие zstd -9.
+package_files() {
+    (
+        export LC_COLLATE=C
+        shopt -s dotglob globstar
+        printf '%s\0' **/*
+    )
+}
+repack_clean_buildinfo() {
+    local pkg_file="$1" stage="$2" epoch
+    rm -rf "$stage"
+    mkdir -p "$stage"
+    bsdtar -xpf "$pkg_file" -C "$stage"
+    epoch="$(sed -n 's/^builddate = //p' "$stage/.BUILDINFO")"
+    [ -n "$epoch" ] || { echo "нет builddate в .BUILDINFO" >&2; exit 1; }
+    sed -i \
+        -e 's|^builddir = .*|builddir = /build|' \
+        -e 's|^startdir = .*|startdir = /startdir|' \
+        -e '/^installed = /d' \
+        "$stage/.BUILDINFO"
+    rm -f "$stage/.MTREE"
+    (
+        cd "$stage"
+        find . -exec touch -h -d "@$epoch" {} +
+        # .MTREE может попасть в перечень раньше записи: --exclude, как в makepkg.
+        # shellcheck disable=SC2094
+        package_files | LANG=C bsdtar --uid 0 --gid 0 --uname root --gname root \
+            -cnf - --format=mtree \
+            --options='!all,use-set,type,uid,gid,mode,time,size,sha256,link' \
+            --null --files-from - --exclude .MTREE | gzip -c -f -n >.MTREE
+        touch -d "@$epoch" .MTREE
+        package_files | LANG=C bsdtar --uid 0 --gid 0 --uname root --gname root \
+            --no-fflags --no-read-sparse -cnf - --null --files-from - |
+            zstd -q -c -T0 -9 - >"$pkg_file.new"
+    )
+    mv -f "$pkg_file.new" "$pkg_file"
+    rm -rf "$stage"
+}
+run repack_clean_buildinfo "$out/$pkg" "$out/build/repack"
+if [ "$dry_run" -eq 0 ]; then
+    bsdtar -xOf "$out/$pkg" .BUILDINFO >"$out/build/BUILDINFO"
+fi
+assert_no_station_paths ".BUILDINFO" "$out/build/BUILDINFO"
 
 echo "== репозиторий pacman"
 run env -C "$out" repo-add duty-herdr.db.tar.gz "$pkg"
 # GitHub не хранит символические ссылки: копии обычными файлами.
 run env -C "$out" cp --remove-destination -L duty-herdr.db.tar.gz duty-herdr.db
 run env -C "$out" cp --remove-destination -L duty-herdr.files.tar.gz duty-herdr.files
+
+if [ "$build_only" -eq 1 ]; then
+    echo "готово (--build-only, без выпуска): $out"
+    exit 0
+fi
 
 echo "== выпуск $tag"
 # gh сам создаёт тег в origin на коммите --target; при сбое выпуск и тег
