@@ -115,8 +115,9 @@ impl ClientShellState {
                     .enumerate()
                     .map(|(index, _)| WorkspaceEntry {
                         index,
-                        indented: false,
+                        depth: 0,
                         last_child: false,
+                        status: snapshot.workspaces[index].agent_status,
                     })
                     .collect()
             } else {

@@ -1000,8 +1000,11 @@ pub(super) fn release_notes_state(
 #[derive(Clone, Copy)]
 pub(super) struct WorkspaceEntry {
     pub(super) index: usize,
-    pub(super) indented: bool,
+    /// Absolute depth: 0 for a top-level node, 1 for its direct children.
+    pub(super) depth: usize,
     pub(super) last_child: bool,
+    /// Status aggregated over the node and its whole subtree.
+    pub(super) status: crate::api::schema::AgentStatus,
 }
 
 impl ClientShellState {

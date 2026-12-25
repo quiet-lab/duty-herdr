@@ -559,7 +559,7 @@ impl ClientShellState {
         })?;
         let next = entries.get(last_position + 1);
         if !next.is_some_and(|entry| {
-            entry.indented
+            entry.depth > 0
                 || last_hit.group_toggle.as_ref().is_some_and(|(_, key)| {
                     snapshot.workspaces[entry.index]
                         .worktree

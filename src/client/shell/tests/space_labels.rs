@@ -120,7 +120,7 @@ rows = [["place", "app"], ["auto_label"]]
 fn active_later_tab_adds_branch_row_under_workspace_and_keeps_hits_aligned() {
     let config = Config::default();
     let (state, rows) = compose_text(&config, with_second_tab(labelled_snapshot(), false));
-    assert!(!rows.iter().any(|row| row.contains("└─")));
+    assert!(!rows.iter().any(|row| row.contains("└ ")));
     let single = state.hits.workspaces[0].rect;
     assert!(rows[usize::from(single.y)].contains("@ herdr · nvim"));
 
@@ -136,7 +136,7 @@ fn active_later_tab_adds_branch_row_under_workspace_and_keeps_hits_aligned() {
     };
     assert!(sidebar(block.y).contains("@ herdr · nvim"));
     let tab_row = sidebar(block.y + 1);
-    assert!(tab_row.contains("└─ @ notes · htop"), "{tab_row}");
+    assert!(tab_row.contains("└ @ notes · htop"), "{tab_row}");
     assert!(sidebar(block.y + 2).contains("main"));
 
     // A click on the tab row belongs to the workspace block.
@@ -166,11 +166,11 @@ fn tab_row_shows_manual_tab_label_only_while_its_agent_lives() {
     projected.tabs[1].custom_label = true;
     let config = Config::default();
     let (_, rows) = compose_text(&config, projected.clone());
-    assert!(line_with(&rows, "└─").contains("@ notes · htop"));
+    assert!(line_with(&rows, "└ ").contains("@ notes · htop"));
 
     projected.tabs[1].agent_label = Some("opus".into());
     let (_, rows) = compose_text(&config, projected);
-    assert!(line_with(&rows, "└─").contains("review"));
+    assert!(line_with(&rows, "└ ").contains("review"));
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn server_without_label_facts_keeps_existing_labels() {
     let config = Config::default();
     let (_, rows) = compose_text(&config, projected);
     line_with(&rows, "client-shell");
-    assert!(!rows.iter().any(|row| row.contains("└─")));
+    assert!(!rows.iter().any(|row| row.contains("└ ")));
 }
 
 #[test]

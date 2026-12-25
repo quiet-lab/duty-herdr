@@ -315,13 +315,11 @@ pub(super) fn render_expanded(
             Row::Endpoint(_) => 1,
             Row::Workspace { endpoint, entry } => {
                 let endpoint = &state.endpoints[*endpoint];
-                let collapsed_groups = collapsed_groups_for_endpoint(state, &endpoint.endpoint_id)
-                    .unwrap_or(&empty_collapsed_groups);
                 endpoint
                     .snapshot
                     .as_deref()
                     .and_then(|snapshot| {
-                        let workspace = snapshot.workspaces.get(entry.index)?;
+                        snapshot.workspaces.get(entry.index)?;
                         Some(
                             super::sidebar::workspace_rows(
                                 super::labels::LabeledSnapshot::new(
@@ -329,12 +327,8 @@ pub(super) fn render_expanded(
                                     Some(&endpoint.labels),
                                 ),
                                 entry.index,
-                                super::sidebar::displayed_workspace_status(
-                                    snapshot,
-                                    workspace,
-                                    collapsed_groups,
-                                ),
-                                entry.indented,
+                                entry.status,
+                                entry.depth > 0,
                                 &config.spaces,
                             )
                             .height(),
@@ -354,7 +348,7 @@ pub(super) fn render_expanded(
                     endpoint: next_endpoint,
                     entry,
                 }),
-            ) if endpoint == next_endpoint => u16::from(!entry.indented) * config.spaces.row_gap,
+            ) if endpoint == next_endpoint => u16::from(entry.depth == 0) * config.spaces.row_gap,
             _ => 0,
         })
         .collect::<Vec<_>>();
@@ -452,16 +446,12 @@ pub(super) fn render_expanded(
                 };
                 let collapsed_groups = collapsed_groups_for_endpoint(state, &endpoint.endpoint_id)
                     .unwrap_or(&empty_collapsed_groups);
-                let status = super::sidebar::displayed_workspace_status(
-                    snapshot,
-                    workspace,
-                    collapsed_groups,
-                );
+                let status = entry.status;
                 let tokens = super::sidebar::workspace_rows(
                     super::labels::LabeledSnapshot::new(snapshot, Some(&endpoint.labels)),
                     entry.index,
                     status,
-                    entry.indented,
+                    entry.depth > 0,
                     &config.spaces,
                 );
                 let height = tokens.height().min(body.height);
@@ -520,7 +510,7 @@ pub(super) fn render_expanded(
                     rect,
                     endpoint_id: endpoint.endpoint_id.clone(),
                     workspace_id: workspace.workspace_id.clone(),
-                    indented: entry.indented,
+                    indented: entry.depth > 0,
                     group_toggle,
                 });
                 y = y

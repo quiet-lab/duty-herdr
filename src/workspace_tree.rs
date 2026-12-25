@@ -218,6 +218,22 @@ struct RootUnit {
     members: Vec<usize>,
 }
 
+/// Source and all of its explicit descendants (any depth) in
+/// `state.workspaces` order. The walk is iterative.
+fn subtree_indexes(children: &HashMap<usize, Vec<usize>>, source: usize) -> Vec<usize> {
+    let mut members = vec![source];
+    let mut cursor = 0;
+    while cursor < members.len() {
+        if let Some(kids) = children.get(&members[cursor]) {
+            members.extend(kids.iter().copied());
+        }
+        cursor += 1;
+    }
+    members.sort_unstable();
+    members.dedup();
+    members
+}
+
 fn root_units(
     nodes: &[WorkspaceNode<'_>],
     grouped: &HashSet<&str>,
@@ -238,7 +254,7 @@ fn root_units(
         if key.is_some_and(|key| !seen_keys.insert(key)) {
             continue;
         }
-        let mut members = match key {
+        let anchors = match key {
             Some(key) => nodes
                 .iter()
                 .enumerate()
@@ -247,14 +263,12 @@ fn root_units(
                 .collect::<Vec<_>>(),
             None => vec![index],
         };
-        let explicit = members
-            .iter()
-            .filter_map(|member| children.get(member))
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>();
-        members.extend(explicit);
+        let mut members = Vec::new();
+        for anchor in &anchors {
+            members.extend(subtree_indexes(children, *anchor));
+        }
         members.sort_unstable();
+        members.dedup();
         units.push(RootUnit {
             anchor: index,
             members,
@@ -324,13 +338,14 @@ pub(crate) fn plan_workspace_move(
             })
     };
     if let Some(siblings) = siblings {
-        return plan_child_move(nodes, source_index, &siblings, placement);
+        return plan_child_move(nodes, &children, source_index, &siblings, placement);
     }
     plan_root_move(nodes, source_index, &grouped, &children, placement)
 }
 
 fn plan_child_move(
     nodes: &[WorkspaceNode<'_>],
+    children: &HashMap<usize, Vec<usize>>,
     source_index: usize,
     siblings: &[usize],
     placement: &WorkspaceMovePlacement,
@@ -344,7 +359,13 @@ fn plan_child_move(
         .copied()
         .filter(|index| *index != source_index)
         .collect::<Vec<_>>();
+    let block = subtree_indexes(children, source_index);
     let dest = destination(placement, position, siblings.len(), |target| {
+        if target != source && block.iter().any(|index| nodes[*index].id == target) {
+            return Err(WorkspaceMoveError(format!(
+                "workspace {target} moves together with workspace {source}"
+            )));
+        }
         remaining
             .iter()
             .position(|index| nodes[*index].id == target)
@@ -357,13 +378,23 @@ fn plan_child_move(
     let Some(dest) = dest else {
         return Ok(None);
     };
-    let insert_index = match remaining.get(dest) {
-        Some(next) => *next,
-        None => remaining.last().map_or(source_index, |last| *last + 1),
-    };
-    Ok(Some(Method::WorkspaceMove(WorkspaceMoveParams {
-        workspace_id: source.to_owned(),
-        insert_index,
+    if block.len() == 1 {
+        let insert_index = match remaining.get(dest) {
+            Some(next) => *next,
+            None => remaining.last().map_or(source_index, |last| *last + 1),
+        };
+        return Ok(Some(Method::WorkspaceMove(WorkspaceMoveParams {
+            workspace_id: source.to_owned(),
+            insert_index,
+        })));
+    }
+    let before_workspace_id = remaining.get(dest).map(|index| nodes[*index].id.to_owned());
+    Ok(Some(Method::WorkspaceMoveBlock(WorkspaceMoveBlockParams {
+        workspace_ids: block
+            .iter()
+            .map(|index| nodes[*index].id.to_owned())
+            .collect(),
+        before_workspace_id,
     })))
 }
 
@@ -767,6 +798,70 @@ mod tests {
         assert_eq!(
             moved(&nodes, "two", WorkspaceMovePlacement::Up),
             ["repo", "two", "one"]
+        );
+    }
+
+    #[test]
+    fn root_with_deep_subtree_moves_as_one_block() {
+        let nodes = [root("a"), child("b", "a"), child("c", "b"), root("x")];
+        assert_eq!(
+            moved(&nodes, "a", WorkspaceMovePlacement::After("x".into())),
+            ["x", "a", "b", "c"]
+        );
+        assert_eq!(
+            moved(&nodes, "x", WorkspaceMovePlacement::Before("a".into())),
+            ["x", "a", "b", "c"]
+        );
+        let method = plan_workspace_move(&nodes, "a", &WorkspaceMovePlacement::After("x".into()))
+            .unwrap()
+            .unwrap();
+        let Method::WorkspaceMoveBlock(params) = &method else {
+            panic!("expected a block move, got {method:?}");
+        };
+        assert_eq!(params.workspace_ids, ["a", "b", "c"]);
+        assert_eq!(params.before_workspace_id, None);
+    }
+
+    #[test]
+    fn nested_child_moves_with_its_subtree_as_one_block() {
+        let nodes = [root("p"), child("b", "p"), child("c", "b"), child("e", "p")];
+        assert_eq!(
+            moved(&nodes, "b", WorkspaceMovePlacement::After("e".into())),
+            ["p", "e", "b", "c"]
+        );
+        let method = plan_workspace_move(&nodes, "b", &WorkspaceMovePlacement::Down)
+            .unwrap()
+            .unwrap();
+        let Method::WorkspaceMoveBlock(params) = &method else {
+            panic!("expected a block move, got {method:?}");
+        };
+        assert_eq!(params.workspace_ids, ["b", "c"]);
+        assert_eq!(params.before_workspace_id, None);
+    }
+
+    #[test]
+    fn nested_child_move_rejects_targets_inside_the_block_and_other_levels() {
+        let nodes = [
+            root("p"),
+            child("b", "p"),
+            child("c", "b"),
+            child("e", "p"),
+            root("q"),
+            child("other", "q"),
+        ];
+        assert!(
+            plan_workspace_move(&nodes, "b", &WorkspaceMovePlacement::After("c".into())).is_err()
+        );
+        assert!(
+            plan_workspace_move(&nodes, "b", &WorkspaceMovePlacement::Before("b".into())).is_err()
+        );
+        assert!(
+            plan_workspace_move(&nodes, "b", &WorkspaceMovePlacement::Before("other".into()))
+                .is_err()
+        );
+        assert!(
+            plan_workspace_move(&nodes, "e", &WorkspaceMovePlacement::After("other".into()))
+                .is_err()
         );
     }
 }
