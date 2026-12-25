@@ -1824,6 +1824,108 @@ mod tests {
         assert_eq!(workspaces[1].assigned_tokens, None);
     }
 
+    fn snapshot_workspace_with_tokens(
+        id: &str,
+        parent: Option<&str>,
+        assigned_tokens: Option<crate::workspace_symbols::AssignedWorkspaceTokens>,
+    ) -> WorkspaceSnapshot {
+        let mut snap = snapshot_workspace(id, parent);
+        snap.assigned_tokens = assigned_tokens;
+        snap
+    }
+
+    fn capture_restored(workspaces: Vec<Workspace>) -> SessionSnapshot {
+        crate::persist::snapshot::capture(
+            &workspaces,
+            &HashMap::new(),
+            &crate::terminal::TerminalRuntimeRegistry::new(),
+            Some(0),
+            0,
+        )
+    }
+
+    fn restored_token<'a>(id: &str, restored: &'a SessionSnapshot) -> &'a WorkspaceSnapshot {
+        restored
+            .workspaces
+            .iter()
+            .find(|ws| ws.id.as_deref() == Some(id))
+            .unwrap()
+    }
+
+    /// 3.2.4: restore keeps the saved pair of a surviving child, without
+    /// re-allocating or normalizing full, partial, or empty pairs.
+    #[tokio::test]
+    async fn token_restore_preserves_saved_pair() {
+        let full = crate::workspace_symbols::AssignedWorkspaceTokens {
+            symbol: Some("🦄".into()),
+            color: Some("#ff4d4d".into()),
+        };
+        let partial = crate::workspace_symbols::AssignedWorkspaceTokens {
+            symbol: Some("🦌".into()),
+            color: None,
+        };
+        let empty = crate::workspace_symbols::AssignedWorkspaceTokens::default();
+        let workspaces = restore_snapshots(vec![
+            snapshot_workspace("root", None),
+            snapshot_workspace_with_tokens("full", Some("root"), Some(full.clone())),
+            snapshot_workspace_with_tokens("partial", Some("root"), Some(partial.clone())),
+            snapshot_workspace_with_tokens("empty", Some("root"), Some(empty.clone())),
+        ]);
+        let restored = capture_restored(workspaces);
+
+        assert_eq!(
+            restored_token("full", &restored)
+                .parent_workspace_id
+                .as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            restored_token("full", &restored).assigned_tokens,
+            Some(full)
+        );
+        assert_eq!(
+            restored_token("partial", &restored).assigned_tokens,
+            Some(partial)
+        );
+        assert_eq!(
+            restored_token("empty", &restored).assigned_tokens,
+            Some(empty)
+        );
+        assert_eq!(restored_token("root", &restored).assigned_tokens, None);
+    }
+
+    /// 3.2.5: an orphaned node loses its saved pair during restore, while its
+    /// surviving child keeps both its parent link and pair.
+    #[tokio::test]
+    async fn token_restore_orphaned_node_loses_pair() {
+        let orphan_pair = crate::workspace_symbols::AssignedWorkspaceTokens {
+            symbol: Some("🦄".into()),
+            color: Some("#ff4d4d".into()),
+        };
+        let child_pair = crate::workspace_symbols::AssignedWorkspaceTokens {
+            symbol: Some("🦌".into()),
+            color: Some("#abcdef".into()),
+        };
+        let workspaces = restore_snapshots(vec![
+            snapshot_workspace_with_tokens("b", Some("missing"), Some(orphan_pair)),
+            snapshot_workspace_with_tokens("c", Some("b"), Some(child_pair.clone())),
+        ]);
+        let restored = capture_restored(workspaces);
+
+        assert_eq!(restored_token("b", &restored).parent_workspace_id, None);
+        assert_eq!(restored_token("b", &restored).assigned_tokens, None);
+        assert_eq!(
+            restored_token("c", &restored)
+                .parent_workspace_id
+                .as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            restored_token("c", &restored).assigned_tokens,
+            Some(child_pair)
+        );
+    }
+
     #[tokio::test]
     async fn restore_carries_persisted_agent_session_metadata() {
         let cwd = std::env::current_dir().unwrap();

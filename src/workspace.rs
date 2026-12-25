@@ -56,6 +56,7 @@ pub(crate) fn clear_invalid_parent_links(workspaces: &mut [Workspace]) -> Vec<St
         .into_iter()
         .map(|index| {
             workspaces[index].parent_workspace_id = None;
+            workspaces[index].assigned_tokens = None;
             workspaces[index].id.clone()
         })
         .collect()
@@ -81,6 +82,7 @@ pub(crate) fn clear_invalid_parent_links_for_restore(workspaces: &mut [Workspace
         .into_iter()
         .map(|index| {
             workspaces[index].parent_workspace_id = None;
+            workspaces[index].assigned_tokens = None;
             workspaces[index].id.clone()
         })
         .collect()
