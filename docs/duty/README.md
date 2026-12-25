@@ -598,7 +598,7 @@ herdr workspace move <ws> --index <N>
 |---|---|
 | `workspace_not_found` | workspace или родитель не существует |
 | `workspace_parent_self` | ссылка на себя |
-| `workspace_parent_cycle` | назначение замыкает цикл: новый родитель — сам workspace или его потомок |
+| `workspace_parent_cycle` | назначение замыкает цикл: новый родитель — потомок workspace |
 | `workspace_parent_worktree_child` | дочерний или родитель — linked-дочерний worktree-группы |
 | `workspace_parent_worktree_group` | дочерний — корень worktree-группы |
 

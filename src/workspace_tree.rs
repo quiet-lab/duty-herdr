@@ -220,7 +220,7 @@ struct RootUnit {
 
 /// Source and all of its explicit descendants (any depth) in
 /// `state.workspaces` order. The walk is iterative.
-fn subtree_indexes(children: &HashMap<usize, Vec<usize>>, source: usize) -> Vec<usize> {
+pub(crate) fn subtree_indexes(children: &HashMap<usize, Vec<usize>>, source: usize) -> Vec<usize> {
     let mut members = vec![source];
     let mut cursor = 0;
     while cursor < members.len() {

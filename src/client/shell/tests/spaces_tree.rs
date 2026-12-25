@@ -429,3 +429,155 @@ fn move_key_binds_a_nested_node_with_its_subtree() {
             )
     ));
 }
+
+#[test]
+fn root_drag_moves_whole_subtree_including_grandchildren() {
+    // a has child b, b has child c, and x is an unrelated root. Dragging a
+    // below x must move a, b and c as one block, not just a and b.
+    let projected = tree(
+        vec![
+            ws("a", None, AgentStatus::Idle, false, None, None),
+            ws("b", Some("a"), AgentStatus::Idle, false, None, None),
+            ws("c", Some("b"), AgentStatus::Idle, false, None, None),
+            ws("x", None, AgentStatus::Idle, false, None, None),
+        ],
+        None,
+    );
+    let (mut state, _) = composed(projected);
+    let a = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|hit| hit.workspace_id == "a")
+        .expect("a hit")
+        .rect;
+    let x = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|hit| hit.workspace_id == "x")
+        .expect("x hit")
+        .rect;
+    let mouse = |kind, column, row| {
+        RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+    state.handle_raw_events(vec![mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        a.x + 2,
+        a.y,
+    )]);
+    state.handle_raw_events(vec![mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        x.x + 2,
+        x.bottom(),
+    )]);
+    let moved = state.handle_raw_events(vec![mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        x.x + 2,
+        x.bottom(),
+    )]);
+    assert!(matches!(
+        &moved.actions[..],
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(
+                &request.method,
+                crate::api::schema::Method::WorkspaceMoveBlock(params)
+                    if params.workspace_ids == ["a", "b", "c"]
+                        && params.before_workspace_id.is_none()
+            )
+    ));
+}
+
+#[test]
+fn root_drag_moves_worktree_group_with_deep_subtree() {
+    // a is the root of a worktree group with linked child l and an explicit
+    // subtree b -> c; x is an unrelated root. Dragging a below x must move the
+    // whole group and the whole explicit subtree as one block.
+    let root_worktree = || ClientShellWorktree {
+        key: "repo".into(),
+        label: "repo".into(),
+        is_linked_worktree: false,
+    };
+    let linked_worktree = || ClientShellWorktree {
+        key: "repo".into(),
+        label: "repo".into(),
+        is_linked_worktree: true,
+    };
+    let projected = tree(
+        vec![
+            ws(
+                "a",
+                None,
+                AgentStatus::Idle,
+                false,
+                None,
+                Some(root_worktree()),
+            ),
+            ws(
+                "l",
+                None,
+                AgentStatus::Idle,
+                false,
+                None,
+                Some(linked_worktree()),
+            ),
+            ws("b", Some("a"), AgentStatus::Idle, false, None, None),
+            ws("c", Some("b"), AgentStatus::Idle, false, None, None),
+            ws("x", None, AgentStatus::Idle, false, None, None),
+        ],
+        None,
+    );
+    let (mut state, _) = composed(projected);
+    let a = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|hit| hit.workspace_id == "a")
+        .expect("a hit")
+        .rect;
+    let x = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|hit| hit.workspace_id == "x")
+        .expect("x hit")
+        .rect;
+    let mouse = |kind, column, row| {
+        RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+    state.handle_raw_events(vec![mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        a.x + 2,
+        a.y,
+    )]);
+    state.handle_raw_events(vec![mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        x.x + 2,
+        x.bottom(),
+    )]);
+    let moved = state.handle_raw_events(vec![mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        x.x + 2,
+        x.bottom(),
+    )]);
+    assert!(matches!(
+        &moved.actions[..],
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(
+                &request.method,
+                crate::api::schema::Method::WorkspaceMoveBlock(params)
+                    if params.workspace_ids == ["a", "l", "b", "c"]
+                        && params.before_workspace_id.is_none()
+            )
+    ));
+}
