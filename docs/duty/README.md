@@ -1,8 +1,10 @@
 # duty-herdr
 
-Форк herdr для рабочего места duty. Ветвь `master` зеркалит upstream
-`herdrdev/herdr` (только fast-forward), ветвь `duty` — `master` с патчами
-форка. Версия в `Cargo.toml` остаётся upstream'ной, признак форка —
+Форк herdr для рабочего места duty. Ветвь `duty` — линия форка с патчами
+поверх upstream `herdrdev/herdr`; ветвь `master` форка хранит
+опубликованные коммиты конфигурации duty и при синхронизации не
+зеркалится и не переписывается. Версия в `Cargo.toml` остаётся
+upstream'ной, признак форка —
 `HERDR_BUILD_ID` (тег выпуска): `herdr --version` печатает
 `herdr 0.9.5 (duty-v0.9.5.1 ee5bfb5)` для выпуска (тег и семь знаков
 коммита) и `herdr 0.9.5 (dev)` для сборки без `HERDR_BUILD_ID`.
@@ -916,12 +918,17 @@ just release-local duty-v0.9.5.1 --install --notes-file заметки.md
 
 ## Слияние upstream
 
-1. `git fetch upstream`, затем в ветви `master`:
-   `git merge --ff-only upstream/master`.
-2. В ветви `duty`: `git merge v0.9.x` (тег upstream), разрешение
-   конфликтов в пользу сохранения патчей форка.
-3. `just test`, `cargo clippy --all-targets`, `cargo fmt --check`.
-4. Выпуск: `just release-local duty-v0.9.x` — сценарий создаёт тег форка.
+1. Синхронизация идёт в отдельной ветви от `origin/duty`:
+   `git switch -c duty-upstream-sync origin/duty`.
+2. Merge input — проверенный `upstream/master`: `git fetch upstream`,
+   затем `git merge --no-ff <коммит upstream/master>`. Стабильный тег
+   upstream не является обязательным merge input. Конфликты
+   разрешаются в пользу патчей форка и контрактов generation 1.
+3. `origin/master` форка в этом процессе не зеркалится и не
+   переписывается; его опубликованные коммиты конфигурации duty
+   сохраняются.
+4. `just test`, `cargo clippy --all-targets`, `cargo fmt --check`.
+5. Выпуск: `just release-local duty-v0.9.x` — сценарий создаёт тег форка.
 
 ## Сборка на станции
 
