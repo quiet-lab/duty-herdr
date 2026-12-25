@@ -765,3 +765,200 @@ fn tab_management_commands_work() {
 
     cleanup_spawned_herdr(herdr, base);
 }
+
+#[test]
+fn workspace_tree_supports_deep_chains_and_refuses_cycles() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+
+    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+
+    let mkdir = |name: &str| {
+        let dir = base.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir.display().to_string()
+    };
+    let a_dir = mkdir("a");
+    let b_dir = mkdir("b");
+    let c_dir = mkdir("c");
+
+    let a = run_cli_json(&socket_path, &["workspace", "create", "--cwd", &a_dir]);
+    let a_id = a["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let b = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--parent", &a_id, "--cwd", &b_dir],
+    );
+    let b_id = b["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(b["result"]["workspace"]["parent_workspace_id"], a_id);
+
+    // The third level must be accepted without `workspace_parent_nested`.
+    let c = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--parent", &b_id, "--cwd", &c_dir],
+    );
+    assert_eq!(c["result"]["workspace"]["parent_workspace_id"], b_id);
+    let c_id = c["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let listed = run_cli_json(&socket_path, &["workspace", "list"]);
+    let link = |id: &str| {
+        listed["result"]["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ws| ws["workspace_id"] == id)
+            .and_then(|ws| ws.get("parent_workspace_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    assert_eq!(link(&a_id), None);
+    assert_eq!(link(&b_id).as_deref(), Some(a_id.as_str()));
+    assert_eq!(link(&c_id).as_deref(), Some(b_id.as_str()));
+
+    // Making a the child of its own grandchild closes a cycle.
+    let cyclic = run_cli(
+        &socket_path,
+        &["workspace", "set-parent", &a_id, "--parent", &c_id],
+    );
+    assert_eq!(cyclic.status.code(), Some(1));
+    let err: serde_json::Value = serde_json::from_slice(&cyclic.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "workspace_parent_cycle");
+
+    cleanup_spawned_herdr(herdr, base);
+}
+
+#[test]
+fn workspace_move_reorders_nested_blocks_and_rejects_invalid_targets() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+
+    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+
+    let mkdir = |name: &str| {
+        let dir = base.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir.display().to_string()
+    };
+    let p_dir = mkdir("p");
+    let b_dir = mkdir("b");
+    let c_dir = mkdir("c");
+    let d_dir = mkdir("d");
+
+    let create = |args: &[&str]| {
+        let value = run_cli_json(&socket_path, args);
+        value["result"]["workspace"]["workspace_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let p_id = create(&["workspace", "create", "--cwd", &p_dir]);
+    let b_id = create(&["workspace", "create", "--parent", &p_id, "--cwd", &b_dir]);
+    let c_id = create(&["workspace", "create", "--parent", &b_id, "--cwd", &c_dir]);
+    let d_id = create(&["workspace", "create", "--parent", &p_id, "--cwd", &d_dir]);
+
+    let order = || {
+        let listed = run_cli_json(&socket_path, &["workspace", "list"]);
+        let listed = listed["result"]["workspaces"].as_array().unwrap();
+        listed
+            .iter()
+            .map(|ws| ws["workspace_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let links = || {
+        let listed = run_cli_json(&socket_path, &["workspace", "list"]);
+        listed["result"]["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ws| {
+                (
+                    ws["workspace_id"].as_str().unwrap().to_string(),
+                    ws.get("parent_workspace_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Moving the nested `b` after its sibling `d` carries `c` along as a block.
+    let moved = run_cli_json(
+        &socket_path,
+        &["workspace", "move", &b_id, "--after", &d_id],
+    );
+    assert_eq!(moved["result"]["type"], "workspace_list");
+    assert_eq!(
+        order().iter().map(String::as_str).collect::<Vec<_>>(),
+        [p_id.as_str(), d_id.as_str(), b_id.as_str(), c_id.as_str()]
+    );
+    // Parent links stay: b and c keep their parents.
+    let after_links = links();
+    assert_eq!(
+        after_links
+            .iter()
+            .find(|(id, _)| id == &b_id)
+            .map(|(_, p)| p.as_deref()),
+        Some(Some(p_id.as_str()))
+    );
+    assert_eq!(
+        after_links
+            .iter()
+            .find(|(id, _)| id == &c_id)
+            .map(|(_, p)| p.as_deref()),
+        Some(Some(b_id.as_str()))
+    );
+
+    // Moving `b` to index 0 puts its block first among p's children.
+    run_cli_json(&socket_path, &["workspace", "move", &b_id, "--index", "0"]);
+    assert_eq!(
+        order().iter().map(String::as_str).collect::<Vec<_>>(),
+        [p_id.as_str(), b_id.as_str(), c_id.as_str(), d_id.as_str()]
+    );
+
+    // A no-op move still prints the current list and changes nothing.
+    let noop = run_cli_json(&socket_path, &["workspace", "move", &b_id, "--index", "0"]);
+    assert_eq!(noop["result"]["type"], "workspace_list");
+    assert_eq!(
+        order().iter().map(String::as_str).collect::<Vec<_>>(),
+        [p_id.as_str(), b_id.as_str(), c_id.as_str(), d_id.as_str()]
+    );
+
+    // A target inside the moved block is refused.
+    let inside = run_cli(
+        &socket_path,
+        &["workspace", "move", &b_id, "--after", &c_id],
+    );
+    assert_eq!(inside.status.code(), Some(2));
+
+    // A target at another level is refused.
+    let other = run_cli(
+        &socket_path,
+        &["workspace", "move", &b_id, "--after", &b_id],
+    );
+    assert_eq!(other.status.code(), Some(2));
+
+    // An out-of-bounds index is refused.
+    let bounds = run_cli(&socket_path, &["workspace", "move", &b_id, "--index", "9"]);
+    assert_eq!(bounds.status.code(), Some(2));
+    assert_eq!(
+        order().iter().map(String::as_str).collect::<Vec<_>>(),
+        [p_id.as_str(), b_id.as_str(), c_id.as_str(), d_id.as_str()]
+    );
+
+    cleanup_spawned_herdr(herdr, base);
+}

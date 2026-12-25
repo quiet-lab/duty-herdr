@@ -132,7 +132,7 @@ fn grouped_worktrees_render_parent_branch_and_indented_child() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("main"));
-    assert!(text.contains("└─"));
+    assert!(text.contains("└ "));
     assert!(text.contains("feature"));
 
     let mut replacement = (**state.snapshot.as_ref().expect("snapshot")).clone();
@@ -452,14 +452,14 @@ fn explicit_tree_snapshot() -> ClientShellSnapshot {
     projected
 }
 
-fn entry_ids(snapshot: &ClientShellSnapshot, collapsed: &[&str]) -> Vec<(String, bool, bool)> {
+fn entry_ids(snapshot: &ClientShellSnapshot, collapsed: &[&str]) -> Vec<(String, usize, bool)> {
     let collapsed = collapsed.iter().map(|key| (*key).to_owned()).collect();
     render::workspace_entries(snapshot, &collapsed)
         .into_iter()
         .map(|entry| {
             (
                 snapshot.workspaces[entry.index].workspace_id.clone(),
-                entry.indented,
+                entry.depth,
                 entry.last_child,
             )
         })
@@ -469,14 +469,14 @@ fn entry_ids(snapshot: &ClientShellSnapshot, collapsed: &[&str]) -> Vec<(String,
 #[test]
 fn explicit_children_render_under_parent_in_workspace_order() {
     let projected = explicit_tree_snapshot();
-    let row = |id: &str, indented, last| (id.to_owned(), indented, last);
+    let row = |id: &str, depth, last| (id.to_owned(), depth, last);
     assert_eq!(
         entry_ids(&projected, &[]),
         [
-            row("ws_1", false, false),
-            row("ws_child", true, false),
-            row("ws_late", true, true),
-            row("ws_other", false, false),
+            row("ws_1", 0, false),
+            row("ws_child", 1, false),
+            row("ws_late", 1, true),
+            row("ws_other", 0, false),
         ]
     );
 
@@ -500,8 +500,8 @@ fn explicit_children_render_under_parent_in_workspace_order() {
             .unwrap_or_else(|| panic!("missing row {label}"))
             .to_owned()
     };
-    assert!(line_with("child-task").contains("├─"));
-    assert!(line_with("late-task").contains("└─"));
+    assert!(line_with("child-task").contains("├ "));
+    assert!(line_with("late-task").contains("└ "));
     assert!(state.hits.workspaces[0].group_toggle.is_some());
 }
 
@@ -509,19 +509,19 @@ fn explicit_children_render_under_parent_in_workspace_order() {
 fn collapsed_explicit_group_keeps_only_focused_child_visible() {
     let mut projected = explicit_tree_snapshot();
     let key = "workspace-parent:ws_1";
-    let row = |id: &str, indented, last| (id.to_owned(), indented, last);
+    let row = |id: &str, depth, last| (id.to_owned(), depth, last);
     assert_eq!(
         entry_ids(&projected, &[key]),
-        [row("ws_1", false, false), row("ws_other", false, false)]
+        [row("ws_1", 0, false), row("ws_other", 0, false)]
     );
     projected.workspaces[0].focused = false;
     projected.workspaces[3].focused = true;
     assert_eq!(
         entry_ids(&projected, &[key]),
         [
-            row("ws_1", false, false),
-            row("ws_late", true, true),
-            row("ws_other", false, false)
+            row("ws_1", 0, false),
+            row("ws_late", 1, true),
+            row("ws_other", 0, false)
         ]
     );
 }
@@ -560,20 +560,20 @@ fn worktree_root_shows_linked_children_before_explicit_children() {
         is_linked_worktree: true,
     });
     projected.workspaces.push(linked);
-    let row = |id: &str, indented, last| (id.to_owned(), indented, last);
+    let row = |id: &str, depth, last| (id.to_owned(), depth, last);
     assert_eq!(
         entry_ids(&projected, &[]),
         [
-            row("ws_1", false, false),
-            row("ws_linked", true, false),
-            row("ws_child", true, false),
-            row("ws_late", true, true),
-            row("ws_other", false, false),
+            row("ws_1", 0, false),
+            row("ws_linked", 1, false),
+            row("ws_child", 1, false),
+            row("ws_late", 1, true),
+            row("ws_other", 0, false),
         ]
     );
     assert_eq!(
         entry_ids(&projected, &["repo"]),
-        [row("ws_1", false, false), row("ws_other", false, false)]
+        [row("ws_1", 0, false), row("ws_other", 0, false)]
     );
 }
 
@@ -814,7 +814,7 @@ fn workspace_drag_moves_parent_worktree_as_one_block_and_rejects_child() {
             assert!(matches!(moved.actions.as_slice(),
                 [ClientShellAction::Endpoint { request, .. }]
                     if matches!(&request.method, crate::api::schema::Method::WorkspaceMoveBlock(params)
-                        if params.workspace_ids == ["ws_duplicate", "ws_1", "ws_child"] && params.before_workspace_id.is_none())));
+                        if params.workspace_ids == ["ws_1", "ws_child", "ws_duplicate"] && params.before_workspace_id.is_none())));
         } else {
             assert!(matches!(moved.actions.as_slice(),
                 [ClientShellAction::Endpoint { request, .. }]

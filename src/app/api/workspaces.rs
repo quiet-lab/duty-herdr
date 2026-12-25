@@ -1299,25 +1299,29 @@ tasks = ["🦄", "🦌"]
     }
 
     #[test]
-    fn api_workspace_set_parent_refuses_cycle_second_level_and_worktree_child() {
+    fn api_workspace_set_parent_refuses_self_cycle_and_worktree_shapes() {
         let (mut app, _) = parent_test_app(&["a", "b", "c", "group-root", "linked", "free"]);
-        assert!(serde_json::from_str::<SuccessResponse>(&set_parent(&mut app, 1, Some(0))).is_ok());
+        app.state.ensure_test_terminals();
+        set_parent(&mut app, 1, Some(0));
         app.state.workspaces[3].worktree_space = Some(worktree_membership("repo", false));
         app.state.workspaces[4].worktree_space = Some(worktree_membership("repo", true));
 
         assert_eq!(
             error_code(&set_parent(&mut app, 0, Some(1))),
-            "workspace_parent_nested",
-            "a cycle is a second nesting level"
+            "workspace_parent_cycle",
+            "making an ancestor the child of its descendant closes a cycle"
         );
+        // A nested parent is allowed: c becomes a grandchild of a.
+        assert!(serde_json::from_str::<SuccessResponse>(&set_parent(&mut app, 2, Some(1))).is_ok());
+        let b_pub = app.public_workspace_id(1);
         assert_eq!(
-            error_code(&set_parent(&mut app, 2, Some(1))),
-            "workspace_parent_nested"
+            app.state.workspaces[2].parent_workspace_id.as_deref(),
+            Some(b_pub.as_str())
         );
+        // Moving the root under its own grandchild closes a cycle.
         assert_eq!(
             error_code(&set_parent(&mut app, 0, Some(2))),
-            "workspace_parent_nested",
-            "a parent cannot become a child"
+            "workspace_parent_cycle"
         );
         assert_eq!(
             error_code(&set_parent(&mut app, 5, Some(5))),
@@ -1347,6 +1351,146 @@ tasks = ["🦄", "🦌"]
             "workspace_not_found"
         );
         assert_eq!(app.state.workspaces[5].parent_workspace_id, None);
+        app.state.assert_invariants_for_test();
+    }
+
+    fn create_child(app: &mut App, parent: usize, label: &str) -> (String, usize) {
+        let cwd =
+            std::env::temp_dir().join(format!("herdr-create-child-{}-{label}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let response = app.handle_workspace_create_child(
+            "req".into(),
+            WorkspaceCreateChildParams {
+                parent_workspace_id: app.public_workspace_id(parent),
+                create: WorkspaceCreateParams {
+                    source_workspace_id: None,
+                    cwd: Some(cwd.display().to_string()),
+                    focus: false,
+                    label: None,
+                    env: Default::default(),
+                },
+            },
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::WorkspaceCreated { workspace, .. } = success.result else {
+            panic!("expected created workspace, got {response}");
+        };
+        let index = app.state.workspaces.len() - 1;
+        (workspace.workspace_id, index)
+    }
+
+    #[tokio::test]
+    async fn api_workspace_create_child_accepts_third_level_and_projects_links() {
+        use super::super::test_support::{exiting_test_command, shutdown_test_runtimes};
+        use crate::config::ShellModeConfig;
+
+        let event_hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            event_hub.clone(),
+        );
+        app.state.default_shell = exiting_test_command().into();
+        app.state.shell_mode = ShellModeConfig::NonLogin;
+        app.state.workspaces = vec![Workspace::test_new("a")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.ensure_test_terminals();
+
+        // a -> b -> c -> d: a chain of depth at least three.
+        let (_, b) = create_child(&mut app, 0, "b");
+        let (_, c) = create_child(&mut app, b, "c");
+        let (d_id, d) = create_child(&mut app, c, "d");
+
+        let workspaces = app.workspace_list_info();
+        let links = |id: &str| {
+            workspaces
+                .iter()
+                .find(|ws| ws.workspace_id == id)
+                .and_then(|ws| ws.parent_workspace_id.clone())
+        };
+        assert_eq!(links(&app.public_workspace_id(0)), None);
+        assert_eq!(
+            links(&app.public_workspace_id(b)).as_deref(),
+            Some(app.public_workspace_id(0).as_str())
+        );
+        assert_eq!(
+            links(&app.public_workspace_id(c)).as_deref(),
+            Some(app.public_workspace_id(b).as_str())
+        );
+        assert_eq!(
+            links(&d_id).as_deref(),
+            Some(app.public_workspace_id(c).as_str())
+        );
+        let c_pub = app.public_workspace_id(c);
+        assert_eq!(
+            app.state.workspaces[d].parent_workspace_id.as_deref(),
+            Some(c_pub.as_str())
+        );
+        // The deep child's creation is visible to subscribers with the link.
+        assert!(event_hub.events_after(0).iter().any(|(_, event)| {
+            matches!(&event.data, EventData::WorkspaceCreated { workspace }
+                if workspace.workspace_id == d_id
+                    && workspace.parent_workspace_id.as_deref()
+                        == Some(app.public_workspace_id(c).as_str()))
+        }));
+        app.state.assert_invariants_for_test();
+        shutdown_test_runtimes(&mut app);
+    }
+
+    #[test]
+    fn api_workspace_set_parent_moves_subtree_with_children_and_propagates_events() {
+        let (mut app, event_hub) = parent_test_app(&["a", "b", "c", "p", "x"]);
+        app.state.ensure_test_terminals();
+        set_parent(&mut app, 1, Some(0));
+        set_parent(&mut app, 2, Some(1));
+        let p0 = app.public_workspace_id(0);
+        let p1 = app.public_workspace_id(1);
+        let p3 = app.public_workspace_id(3);
+        assert_eq!(
+            app.state.workspaces[1].parent_workspace_id.as_deref(),
+            Some(p0.as_str())
+        );
+        assert_eq!(
+            app.state.workspaces[2].parent_workspace_id.as_deref(),
+            Some(p1.as_str())
+        );
+
+        let baseline = event_hub.events_after(0).last().map_or(0, |event| event.0);
+        // p is outside the subtree rooted at b; move b (with child c) under p.
+        let response = set_parent(&mut app, 1, Some(3));
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::WorkspaceInfo { workspace } = success.result else {
+            panic!("expected workspace info");
+        };
+        assert_eq!(workspace.parent_workspace_id.as_deref(), Some(p3.as_str()));
+        assert_eq!(
+            app.state.workspaces[1].parent_workspace_id.as_deref(),
+            Some(p3.as_str())
+        );
+        // c keeps its immediate parent b.
+        assert_eq!(
+            app.state.workspaces[2].parent_workspace_id.as_deref(),
+            Some(p1.as_str())
+        );
+        // Exactly one update for b with the new parent.
+        let updates = event_hub
+            .events_after(baseline)
+            .into_iter()
+            .filter(|(_, event)| matches!(event.event, EventKind::WorkspaceUpdated))
+            .collect::<Vec<_>>();
+        assert_eq!(updates.len(), 1);
+        assert!(matches!(
+            &updates[0].1.data,
+            EventData::WorkspaceUpdated { workspace }
+                if workspace.workspace_id == p1
+                    && workspace.parent_workspace_id.as_deref() == Some(p3.as_str())
+        ));
+        app.state.assert_invariants_for_test();
     }
 
     #[test]
@@ -1376,6 +1520,102 @@ tasks = ["🦄", "🦌"]
                 if workspace.workspace_id == child_id
                     && workspace.parent_workspace_id.is_none()
         )));
+    }
+
+    #[test]
+    fn api_workspace_close_root_releases_only_direct_children_once_each() {
+        let (mut app, event_hub) = parent_test_app(&["a", "b", "c", "d", "e"]);
+        app.state.ensure_test_terminals();
+        set_parent(&mut app, 1, Some(0)); // b -> a
+        set_parent(&mut app, 2, Some(1)); // c -> b (grandchild)
+        set_parent(&mut app, 3, Some(0)); // d -> a
+        set_parent(&mut app, 4, Some(3)); // e -> d (grandchild)
+        let b_id = app.public_workspace_id(1);
+        let c_id = app.public_workspace_id(2);
+        let d_id = app.public_workspace_id(3);
+        let baseline = event_hub.events_after(0).last().map_or(0, |event| event.0);
+
+        let response = app.handle_workspace_close(
+            "req".into(),
+            WorkspaceCloseParams {
+                workspace_id: app.public_workspace_id(0),
+                close_group: false,
+            },
+        );
+        assert!(serde_json::from_str::<SuccessResponse>(&response).is_ok());
+
+        // b and d become roots; c and e keep their parents and stay open.
+        assert_eq!(app.state.workspaces.len(), 4);
+        assert_eq!(app.state.workspaces[0].parent_workspace_id, None);
+        assert_eq!(app.state.workspaces[0].id, b_id);
+        assert_eq!(app.state.workspaces[1].id, c_id);
+        assert_eq!(
+            app.state.workspaces[1].parent_workspace_id.as_deref(),
+            Some(b_id.as_str())
+        );
+        assert_eq!(app.state.workspaces[2].id, d_id);
+        assert_eq!(app.state.workspaces[2].parent_workspace_id, None);
+        // e retains d as its parent.
+        assert!(app.state.workspaces[3].parent_workspace_id.as_deref() == Some(d_id.as_str()));
+
+        let updates = event_hub
+            .events_after(baseline)
+            .into_iter()
+            .filter(|(_, event)| matches!(event.event, EventKind::WorkspaceUpdated))
+            .collect::<Vec<_>>();
+        assert_eq!(updates.len(), 2, "only direct children are updated");
+        let mut updated_ids = updates
+            .iter()
+            .filter_map(|(_, event)| match &event.data {
+                EventData::WorkspaceUpdated { workspace } => Some(workspace.workspace_id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        updated_ids.sort();
+        let mut expected = vec![b_id, d_id];
+        expected.sort();
+        assert_eq!(updated_ids, expected);
+        app.state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn api_workspace_close_intermediate_node_promotes_grandchild_to_root() {
+        let (mut app, event_hub) = parent_test_app(&["a", "b", "c"]);
+        app.state.ensure_test_terminals();
+        set_parent(&mut app, 1, Some(0)); // b -> a
+        set_parent(&mut app, 2, Some(1)); // c -> b
+        let a_id = app.public_workspace_id(0);
+        let c_id = app.public_workspace_id(2);
+        let baseline = event_hub.events_after(0).last().map_or(0, |event| event.0);
+
+        let response = app.handle_workspace_close(
+            "req".into(),
+            WorkspaceCloseParams {
+                workspace_id: app.public_workspace_id(1),
+                close_group: false,
+            },
+        );
+        assert!(serde_json::from_str::<SuccessResponse>(&response).is_ok());
+
+        assert_eq!(app.state.workspaces.len(), 2);
+        assert_eq!(app.state.workspaces[0].id, a_id);
+        assert_eq!(app.state.workspaces[1].id, c_id);
+        assert_eq!(
+            app.state.workspaces[1].parent_workspace_id, None,
+            "c becomes a root, not a child of a"
+        );
+        let updates = event_hub
+            .events_after(baseline)
+            .into_iter()
+            .filter(|(_, event)| matches!(event.event, EventKind::WorkspaceUpdated))
+            .collect::<Vec<_>>();
+        assert_eq!(updates.len(), 1);
+        assert!(matches!(
+            &updates[0].1.data,
+            EventData::WorkspaceUpdated { workspace }
+                if workspace.workspace_id == c_id && workspace.parent_workspace_id.is_none()
+        ));
+        app.state.assert_invariants_for_test();
     }
 
     #[test]
@@ -1527,5 +1767,254 @@ tasks = ["🦄", "🦌"]
         };
         assert_eq!(workspaces[0].workspace_id, moved_id);
         assert!(event_hub.events_after(0).is_empty());
+    }
+
+    // ── token lifecycle tests (3.1 external check & 3.2 persistence) ──
+
+    fn extended_symbol_rules_toml() -> &'static str {
+        r##"
+[[ui.workspace_symbols.dirs]]
+path = "/work/duty"
+main = "🦁"
+tasks = ["🦄", "🦌", "🦊"]
+
+[[ui.workspace_symbols.dirs]]
+path = "/other"
+main = "⭐"
+tasks = ["a", "b"]
+
+[ui.workspace_symbols.outside]
+main = "🏠"
+tasks = ["o"]
+"##
+    }
+
+    fn token_test_app(dirs: &[&str]) -> (App, crate::api::EventHub) {
+        let config: Config = toml::from_str(extended_symbol_rules_toml()).unwrap();
+        let event_hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &config,
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            event_hub.clone(),
+        );
+        app.state.workspaces = dirs
+            .iter()
+            .map(|dir| {
+                let mut ws = Workspace::test_new("ws");
+                ws.cached_identity_cwd = PathBuf::from(dir);
+                ws.cached_git_space = None;
+                ws
+            })
+            .collect();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        (app, event_hub)
+    }
+
+    fn token_symbol(app: &App, ws: usize) -> Option<String> {
+        app.workspace_info(ws).tokens.get("symbol").cloned()
+    }
+
+    /// 3.1.1: child gets free symbol of the nearest parent's directory.
+    #[test]
+    fn token_child_uses_nearest_parent_directory() {
+        // Parent in /work/duty, parent of parent in /outside
+        let dirs = ["/work/duty", "/outside"];
+        let (mut app, _) = token_test_app(&dirs);
+        set_parent(&mut app, 1, Some(0));
+        // Child of /work/duty gets 🦄 from duty's tasks.
+        assert_eq!(token_symbol(&app, 1).as_deref(), Some("🦄"));
+    }
+
+    /// 3.1.2: child of a workspace outside dirs falls back to outside.
+    #[test]
+    fn token_child_outside_uses_outside_rules() {
+        // Parent in /outside, which is not in any dirs entry.
+        let dirs = ["/work/duty", "/outside"];
+        let (mut app, _) = token_test_app(&dirs);
+        set_parent(&mut app, 0, Some(1));
+        // Child of outside parent gets o from outside.tasks.
+        assert_eq!(token_symbol(&app, 0).as_deref(), Some("o"));
+    }
+
+    /// 3.1.3: first free symbol skips symbols already in use.
+    #[test]
+    fn token_skips_used_symbols() {
+        let dirs = ["/work/duty", "/work/duty", "/work/duty"];
+        let (mut app, _) = token_test_app(&dirs);
+        // First child gets 🦄.
+        set_parent(&mut app, 1, Some(0));
+        assert_eq!(token_symbol(&app, 1).as_deref(), Some("🦄"));
+        // Second child skips 🦄 and gets 🦌.
+        set_parent(&mut app, 2, Some(0));
+        assert_eq!(token_symbol(&app, 2).as_deref(), Some("🦌"));
+    }
+
+    /// 3.1.4: symbols exhausted → no symbol, but color still assigned.
+    #[test]
+    fn token_exhausted_symbols_give_no_symbol_but_color() {
+        let dirs = [
+            "/work/duty",
+            "/work/duty",
+            "/work/duty",
+            "/work/duty",
+            "/work/duty",
+        ];
+        let (mut app, _) = token_test_app(&dirs);
+        for child in 1..=4 {
+            set_parent(&mut app, child, Some(0));
+        }
+        let color3 = app.workspace_info(3).tokens.get("color").cloned();
+        let color4 = app.workspace_info(4).tokens.get("color").cloned();
+        assert_eq!(token_symbol(&app, 3).as_deref(), Some("🦊"));
+        // 4th child has no symbol left, but has a color.
+        assert_eq!(token_symbol(&app, 4), None);
+        assert!(color3.is_some());
+        assert!(color4.is_some());
+    }
+
+    /// 3.1.5: external symbol occupies a slot.
+    #[test]
+    fn token_external_symbol_skipped() {
+        let dirs = ["/work/duty", "/work/duty", "/work/duty"];
+        let (mut app, _) = token_test_app(&dirs);
+        // Report external symbol 🦄 on workspace 2, which will be the second child.
+        report_workspace_token(&mut app, 2, "symbol", "🦄");
+        // First child: 🦄 is already taken by workspace 2's external token → gets 🦌.
+        set_parent(&mut app, 1, Some(0));
+        assert_eq!(token_symbol(&app, 1).as_deref(), Some("🦌"));
+        // Second child gets 🦄 (first free, own external excluded from used set)
+        // and gains a pinned color; its parent link is now set.
+        set_parent(&mut app, 2, Some(0));
+        assert_eq!(token_symbol(&app, 2).as_deref(), Some("🦄"));
+        let info = app.workspace_info(2);
+        assert!(info.tokens.contains_key("color"));
+        assert!(info.parent_workspace_id.is_some());
+    }
+
+    /// 3.1.6: same parent again → tokens unchanged, no event.
+    #[test]
+    fn token_same_parent_keeps_pair_and_emits_no_event() {
+        let (mut app, event_hub) = token_test_app(&["/work/duty", "/work/duty"]);
+        set_parent(&mut app, 1, Some(0));
+        let symbol = token_symbol(&app, 1);
+        let color = app.workspace_info(1).tokens.get("color").cloned();
+        let baseline = event_hub.events_after(0).last().map_or(0, |e| e.0);
+
+        set_parent(&mut app, 1, Some(0));
+        assert_eq!(token_symbol(&app, 1), symbol);
+        assert_eq!(app.workspace_info(1).tokens.get("color").cloned(), color);
+        let new_events = event_hub
+            .events_after(baseline)
+            .into_iter()
+            .filter(|(_, e)| matches!(e.event, EventKind::WorkspaceUpdated))
+            .count();
+        assert_eq!(new_events, 0);
+    }
+
+    /// 3.1.7: --clear returns the workspace to a root using `main`.
+    #[test]
+    fn token_clear_restores_main() {
+        let (mut app, _) = token_test_app(&["/work/duty", "/work/duty"]);
+        set_parent(&mut app, 1, Some(0));
+        assert_eq!(token_symbol(&app, 1).as_deref(), Some("🦄"));
+        assert!(app.workspace_info(1).tokens.contains_key("color"));
+
+        set_parent(&mut app, 1, None);
+        assert_eq!(token_symbol(&app, 1).as_deref(), Some("🦁"));
+        assert!(!app.workspace_info(1).tokens.contains_key("color"));
+    }
+
+    /// 3.2.1: children keep their pairs when parent is moved.
+    #[test]
+    fn token_children_keep_pairs_when_parent_moves() {
+        let dirs = ["/work/duty", "/work/duty", "/work/duty", "/other"];
+        let (mut app, _) = token_test_app(&dirs);
+        set_parent(&mut app, 1, Some(0)); // B → A, B gets 🦄
+        set_parent(&mut app, 2, Some(1)); // C → B, C gets 🦌
+        let c_symbol = token_symbol(&app, 2);
+        let c_color = app.workspace_info(2).tokens.get("color").cloned();
+
+        // Move B to another parent in a different directory: B is reassigned
+        // from the new parent's rules, while C keeps its parent and pair.
+        set_parent(&mut app, 1, Some(3));
+        assert_eq!(token_symbol(&app, 1).as_deref(), Some("a"));
+        let b_id = app.workspace_info(1).workspace_id.clone();
+        assert_eq!(
+            app.workspace_info(2).parent_workspace_id.as_deref(),
+            Some(b_id.as_str())
+        );
+        assert_eq!(token_symbol(&app, 2), c_symbol);
+        assert_eq!(app.workspace_info(2).tokens.get("color").cloned(), c_color);
+    }
+
+    /// 3.2.2: close parent → direct child becomes root (main), loses assigned tokens.
+    #[test]
+    fn token_close_parent_child_becomes_root_with_main() {
+        let (mut app, _) = token_test_app(&["/work/duty", "/work/duty", "/work/duty"]);
+        app.state.ensure_test_terminals();
+        set_parent(&mut app, 1, Some(0)); // B → A
+        set_parent(&mut app, 2, Some(1)); // C → B
+        let parent_id = app.public_workspace_id(0);
+        let child_id = app.public_workspace_id(1);
+        let grandchild_id = app.public_workspace_id(2);
+        let c_symbol = token_symbol(&app, 2);
+        let c_color = app.workspace_info(2).tokens.get("color").cloned();
+
+        let response = app.handle_workspace_close(
+            "req".into(),
+            WorkspaceCloseParams {
+                workspace_id: parent_id,
+                close_group: false,
+            },
+        );
+        assert!(serde_json::from_str::<SuccessResponse>(&response).is_ok());
+
+        // B is now a root: shows main, no color, no parent link.
+        let b_idx = app.parse_workspace_id(&child_id).unwrap();
+        let info_b = app.workspace_info(b_idx);
+        assert_eq!(info_b.parent_workspace_id, None);
+        assert_eq!(info_b.tokens.get("symbol").map(String::as_str), Some("🦁"));
+        assert!(!info_b.tokens.contains_key("color"));
+
+        // C (grandchild) keeps its parent B and its pair.
+        let c_idx = app.parse_workspace_id(&grandchild_id).unwrap();
+        let info_c = app.workspace_info(c_idx);
+        assert_eq!(
+            info_c.parent_workspace_id.as_deref(),
+            Some(child_id.as_str())
+        );
+        assert_eq!(info_c.tokens.get("symbol").cloned(), c_symbol);
+        assert_eq!(info_c.tokens.get("color").cloned(), c_color);
+    }
+
+    /// 3.2.3: close intermediate node → grandchild becomes root with main.
+    #[test]
+    fn token_close_intermediate_node_grandchild_becomes_root() {
+        let (mut app, _) = token_test_app(&["/work/duty", "/work/duty", "/work/duty"]);
+        app.state.ensure_test_terminals();
+        set_parent(&mut app, 1, Some(0)); // B → A
+        set_parent(&mut app, 2, Some(1)); // C → B
+        let mid_id = app.public_workspace_id(1);
+        let grandchild_id = app.public_workspace_id(2);
+
+        let response = app.handle_workspace_close(
+            "req".into(),
+            WorkspaceCloseParams {
+                workspace_id: mid_id,
+                close_group: false,
+            },
+        );
+        assert!(serde_json::from_str::<SuccessResponse>(&response).is_ok());
+
+        // C becomes a root: shows main, no color, no parent link.
+        let c_idx = app.parse_workspace_id(&grandchild_id).unwrap();
+        let info = app.workspace_info(c_idx);
+        assert_eq!(info.parent_workspace_id, None);
+        assert_eq!(info.tokens.get("symbol").map(String::as_str), Some("🦁"));
+        assert!(!info.tokens.contains_key("color"));
     }
 }

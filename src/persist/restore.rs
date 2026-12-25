@@ -309,8 +309,9 @@ fn restore_with_imports_and_failures(
         }
     }
     crate::workspace::reserve_workspace_ids(&workspaces);
-    // A saved parent may be gone: it failed to restore or the snapshot is older.
-    crate::workspace::clear_invalid_parent_links(&mut workspaces);
+    // Restore parent links deterministically: hard-invalid links are detached
+    // first, then links that would close a cycle among already-accepted links.
+    crate::workspace::clear_invalid_parent_links_for_restore(&mut workspaces);
     ((workspaces, terminals, terminal_runtimes), failed_imports)
 }
 
@@ -1607,6 +1608,175 @@ mod tests {
         assert_eq!(workspaces[2].parent_workspace_id, None);
     }
 
+    fn snapshot_workspace(id: &str, parent: Option<&str>) -> WorkspaceSnapshot {
+        let cwd = std::env::current_dir().unwrap();
+        WorkspaceSnapshot {
+            id: Some(id.into()),
+            custom_name: None,
+            identity_cwd: cwd.clone(),
+            worktree_space: None,
+            parent_workspace_id: parent.map(String::from),
+            assigned_tokens: None,
+            reported_metadata: None,
+            public_pane_numbers: HashMap::new(),
+            next_public_pane_number: 0,
+            public_tab_numbers: Vec::new(),
+            next_public_tab_number: 0,
+            tabs: vec![TabSnapshot {
+                custom_name: None,
+                layout: LayoutSnapshot::Pane(0),
+                panes: HashMap::from([(
+                    0,
+                    super::super::snapshot::PaneSnapshot {
+                        cwd: cwd.clone(),
+                        label: None,
+                        agent_name: None,
+                        managed_agent_kind: None,
+                        agent_session: None,
+                        agent_resume: None,
+                        launch_argv: None,
+                        reported_metadata: None,
+                    },
+                )]),
+                zoomed: false,
+                focused: Some(0),
+                root_pane: Some(0),
+            }],
+            active_tab: 0,
+        }
+    }
+
+    fn restore_snapshots(snaps: Vec<WorkspaceSnapshot>) -> Vec<Workspace> {
+        let snapshot = SessionSnapshot {
+            version: super::super::snapshot::SNAPSHOT_VERSION,
+            workspaces: snaps,
+            active: Some(0),
+            selected: 0,
+            sidebar_width: None,
+            sidebar_section_split: None,
+            collapsed_space_keys: Default::default(),
+        };
+        let (events, _rx) = mpsc::channel(32);
+        let (workspaces, _, _) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            false,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        workspaces
+    }
+
+    fn observed_links(workspaces: &[Workspace]) -> Vec<(&str, Option<&str>)> {
+        workspaces
+            .iter()
+            .map(|ws| (ws.id.as_str(), ws.parent_workspace_id.as_deref()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_deep_tree_and_drops_only_missing_ancestors() {
+        // a -> b -> c -> d: all present, so every link survives.
+        let deep = restore_snapshots(vec![
+            snapshot_workspace("a", None),
+            snapshot_workspace("b", Some("a")),
+            snapshot_workspace("c", Some("b")),
+            snapshot_workspace("d", Some("c")),
+        ]);
+        assert_eq!(
+            observed_links(&deep),
+            [
+                ("a", None),
+                ("b", Some("a")),
+                ("c", Some("b")),
+                ("d", Some("c")),
+            ]
+        );
+
+        // A missing intermediate ancestor detaches only its direct children.
+        let gone = restore_snapshots(vec![
+            snapshot_workspace("b", Some("a")),
+            snapshot_workspace("c", Some("b")),
+            snapshot_workspace("d", Some("a")),
+        ]);
+        assert_eq!(
+            observed_links(&gone),
+            [("b", None), ("c", Some("b")), ("d", None),]
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_detaches_self_link_and_keeps_working_child() {
+        let workspaces = restore_snapshots(vec![
+            snapshot_workspace("a", Some("a")),
+            snapshot_workspace("c", Some("a")),
+        ]);
+        assert_eq!(observed_links(&workspaces), [("a", None), ("c", Some("a"))]);
+    }
+
+    #[tokio::test]
+    async fn restore_resolves_two_and_three_node_cycles_deterministically() {
+        // A <-> B with order A, B: A->B accepted first, B->A dropped.
+        let two = restore_snapshots(vec![
+            snapshot_workspace("a", Some("b")),
+            snapshot_workspace("b", Some("a")),
+        ]);
+        assert_eq!(observed_links(&two), [("a", Some("b")), ("b", None)]);
+
+        // A -> B -> C -> A with order A, B, C: C->A dropped.
+        let three = restore_snapshots(vec![
+            snapshot_workspace("a", Some("b")),
+            snapshot_workspace("b", Some("c")),
+            snapshot_workspace("c", Some("a")),
+        ]);
+        assert_eq!(
+            observed_links(&three),
+            [("a", Some("b")), ("b", Some("c")), ("c", None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_detaches_invalid_worktree_roles_in_place() {
+        let membership = |key: &str, linked: bool| {
+            Some(crate::workspace::WorktreeSpaceMembership {
+                key: key.into(),
+                label: key.into(),
+                repo_root: PathBuf::from("/repo"),
+                checkout_path: PathBuf::from("/repo/checkout"),
+                is_linked_worktree: linked,
+            })
+        };
+        let mut root = snapshot_workspace("root", Some("p"));
+        root.worktree_space = membership("repo", false);
+        let mut linked = snapshot_workspace("linked", Some("p"));
+        linked.worktree_space = membership("repo", true);
+        let child_of_linked = snapshot_workspace("x", Some("linked"));
+        let ordinary = snapshot_workspace("c", Some("p"));
+        let parent = snapshot_workspace("p", None);
+
+        let workspaces = restore_snapshots(vec![parent, root, linked, child_of_linked, ordinary]);
+        assert_eq!(
+            observed_links(&workspaces),
+            [
+                ("p", None),
+                // root: a worktree group root kept as a child is detached.
+                ("root", None),
+                // linked: a linked worktree child is detached (stays in group).
+                ("linked", None),
+                // x: parent `linked` is a linked worktree, detached.
+                ("x", None),
+                // c: an ordinary child of an ordinary parent stays linked.
+                ("c", Some("p")),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn restore_keeps_assigned_workspace_tokens_and_reads_snapshots_without_them() {
         let mut snapshot: SessionSnapshot = serde_json::from_str(include_str!(
@@ -1652,6 +1822,108 @@ mod tests {
 
         assert_eq!(workspaces[0].assigned_tokens, Some(assigned));
         assert_eq!(workspaces[1].assigned_tokens, None);
+    }
+
+    fn snapshot_workspace_with_tokens(
+        id: &str,
+        parent: Option<&str>,
+        assigned_tokens: Option<crate::workspace_symbols::AssignedWorkspaceTokens>,
+    ) -> WorkspaceSnapshot {
+        let mut snap = snapshot_workspace(id, parent);
+        snap.assigned_tokens = assigned_tokens;
+        snap
+    }
+
+    fn capture_restored(workspaces: Vec<Workspace>) -> SessionSnapshot {
+        crate::persist::snapshot::capture(
+            &workspaces,
+            &HashMap::new(),
+            &crate::terminal::TerminalRuntimeRegistry::new(),
+            Some(0),
+            0,
+        )
+    }
+
+    fn restored_token<'a>(id: &str, restored: &'a SessionSnapshot) -> &'a WorkspaceSnapshot {
+        restored
+            .workspaces
+            .iter()
+            .find(|ws| ws.id.as_deref() == Some(id))
+            .unwrap()
+    }
+
+    /// 3.2.4: restore keeps the saved pair of a surviving child, without
+    /// re-allocating or normalizing full, partial, or empty pairs.
+    #[tokio::test]
+    async fn token_restore_preserves_saved_pair() {
+        let full = crate::workspace_symbols::AssignedWorkspaceTokens {
+            symbol: Some("🦄".into()),
+            color: Some("#ff4d4d".into()),
+        };
+        let partial = crate::workspace_symbols::AssignedWorkspaceTokens {
+            symbol: Some("🦌".into()),
+            color: None,
+        };
+        let empty = crate::workspace_symbols::AssignedWorkspaceTokens::default();
+        let workspaces = restore_snapshots(vec![
+            snapshot_workspace("root", None),
+            snapshot_workspace_with_tokens("full", Some("root"), Some(full.clone())),
+            snapshot_workspace_with_tokens("partial", Some("root"), Some(partial.clone())),
+            snapshot_workspace_with_tokens("empty", Some("root"), Some(empty.clone())),
+        ]);
+        let restored = capture_restored(workspaces);
+
+        assert_eq!(
+            restored_token("full", &restored)
+                .parent_workspace_id
+                .as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            restored_token("full", &restored).assigned_tokens,
+            Some(full)
+        );
+        assert_eq!(
+            restored_token("partial", &restored).assigned_tokens,
+            Some(partial)
+        );
+        assert_eq!(
+            restored_token("empty", &restored).assigned_tokens,
+            Some(empty)
+        );
+        assert_eq!(restored_token("root", &restored).assigned_tokens, None);
+    }
+
+    /// 3.2.5: an orphaned node loses its saved pair during restore, while its
+    /// surviving child keeps both its parent link and pair.
+    #[tokio::test]
+    async fn token_restore_orphaned_node_loses_pair() {
+        let orphan_pair = crate::workspace_symbols::AssignedWorkspaceTokens {
+            symbol: Some("🦄".into()),
+            color: Some("#ff4d4d".into()),
+        };
+        let child_pair = crate::workspace_symbols::AssignedWorkspaceTokens {
+            symbol: Some("🦌".into()),
+            color: Some("#abcdef".into()),
+        };
+        let workspaces = restore_snapshots(vec![
+            snapshot_workspace_with_tokens("b", Some("missing"), Some(orphan_pair)),
+            snapshot_workspace_with_tokens("c", Some("b"), Some(child_pair.clone())),
+        ]);
+        let restored = capture_restored(workspaces);
+
+        assert_eq!(restored_token("b", &restored).parent_workspace_id, None);
+        assert_eq!(restored_token("b", &restored).assigned_tokens, None);
+        assert_eq!(
+            restored_token("c", &restored)
+                .parent_workspace_id
+                .as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            restored_token("c", &restored).assigned_tokens,
+            Some(child_pair)
+        );
     }
 
     #[tokio::test]

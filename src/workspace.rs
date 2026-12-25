@@ -56,6 +56,33 @@ pub(crate) fn clear_invalid_parent_links(workspaces: &mut [Workspace]) -> Vec<St
         .into_iter()
         .map(|index| {
             workspaces[index].parent_workspace_id = None;
+            workspaces[index].assigned_tokens = None;
+            workspaces[index].id.clone()
+        })
+        .collect()
+}
+
+/// Restores parent links from a snapshot: hard-invalid links are detached and
+/// cycle-closing links are dropped deterministically, in `state.workspaces`
+/// order. Unlike `clear_invalid_parent_links`, this never signals the caller
+/// with events; restore publishes the final state later.
+pub(crate) fn clear_invalid_parent_links_for_restore(workspaces: &mut [Workspace]) -> Vec<String> {
+    if workspaces
+        .iter()
+        .all(|workspace| workspace.parent_workspace_id.is_none())
+    {
+        return Vec::new();
+    }
+    let nodes = workspaces
+        .iter()
+        .map(Workspace::tree_node)
+        .collect::<Vec<_>>();
+    let invalid = crate::workspace_tree::invalid_parent_links_for_restore(&nodes);
+    invalid
+        .into_iter()
+        .map(|index| {
+            workspaces[index].parent_workspace_id = None;
+            workspaces[index].assigned_tokens = None;
             workspaces[index].id.clone()
         })
         .collect()
@@ -242,7 +269,7 @@ pub struct Workspace {
     pub(crate) cached_git_space: Option<GitSpaceMetadata>,
     /// Explicit Herdr-managed worktree grouping provenance.
     pub worktree_space: Option<WorktreeSpaceMembership>,
-    /// Explicit parent workspace id; one nesting level, see `crate::workspace_tree`.
+    /// Explicit parent workspace id; arbitrary depth, see `crate::workspace_tree`.
     pub parent_workspace_id: Option<String>,
     pub(crate) metadata_tokens: crate::metadata_tokens::MetadataTokens,
     /// `symbol`/`color` pinned when the workspace became a child; see

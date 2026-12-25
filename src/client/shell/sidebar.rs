@@ -257,12 +257,12 @@ pub(crate) fn render_sidebar(
             snapshot
                 .workspaces
                 .get(entry.index)
-                .map(|workspace| {
+                .map(|_| {
                     workspace_rows(
                         labeled,
                         entry.index,
-                        displayed_workspace_status(snapshot, workspace, state.collapsed_groups),
-                        entry.indented,
+                        entry.status,
+                        entry.depth > 0,
                         &config.spaces,
                     )
                     .height()
@@ -276,7 +276,7 @@ pub(crate) fn render_sidebar(
         .map(|(index, _)| {
             entries
                 .get(index + 1)
-                .map_or(0, |next| u16::from(!next.indented) * config.spaces.row_gap)
+                .map_or(0, |next| u16::from(next.depth == 0) * config.spaces.row_gap)
         })
         .collect::<Vec<_>>();
     let mut metrics = super::scroll::list_scroll_metrics(
@@ -317,8 +317,14 @@ pub(crate) fn render_sidebar(
         let Some(workspace) = snapshot.workspaces.get(entry.index) else {
             continue;
         };
-        let status = displayed_workspace_status(snapshot, workspace, state.collapsed_groups);
-        let rows = workspace_rows(labeled, entry.index, status, entry.indented, &config.spaces);
+        let status = entry.status;
+        let rows = workspace_rows(
+            labeled,
+            entry.index,
+            status,
+            entry.depth > 0,
+            &config.spaces,
+        );
         let row_height = rows.height().min(body.height);
         if y.saturating_add(row_height) > body.bottom() {
             break;
@@ -365,12 +371,12 @@ pub(crate) fn render_sidebar(
             rect,
             endpoint_id: ClientEndpointId::Local,
             workspace_id: workspace.workspace_id.clone(),
-            indented: entry.indented,
+            indented: entry.depth > 0,
             group_toggle,
         });
         let gap = entries
             .get(entry_position + 1)
-            .map_or(0, |next| u16::from(!next.indented) * config.spaces.row_gap);
+            .map_or(0, |next| u16::from(next.depth == 0) * config.spaces.row_gap);
         y = y.saturating_add(row_height + gap);
     }
 
@@ -495,6 +501,246 @@ pub(crate) fn workspace_tree_nodes(
         .collect()
 }
 
+/// Per-projection facts computed once from the snapshot, reused by every row.
+struct Projection {
+    /// Explicit parent index for each workspace, or `None` for roots and linked members.
+    parent_of: Vec<Option<usize>>,
+    /// Absolute depth: 0 for roots and group roots, 1 for their direct display children.
+    depth: Vec<usize>,
+    /// Status aggregated over each node and its whole subtree.
+    aggregated: Vec<crate::api::schema::AgentStatus>,
+    focused_index: Option<usize>,
+}
+
+impl Projection {
+    /// Index of the focused workspace when it is an explicit descendant of `index`.
+    fn focused_descendant(&self, index: usize) -> Option<usize> {
+        let focused = self.focused_index?;
+        if focused == index {
+            return None;
+        }
+        let mut current = focused;
+        while let Some(parent) = self.parent_of[current] {
+            if parent == index {
+                return Some(focused);
+            }
+            current = parent;
+        }
+        None
+    }
+}
+
+/// Maps each explicit parent to its children and computes depths, so that a
+/// single projection feeds every row without per-row tree work.
+fn project_tree(
+    nodes: &[crate::workspace_tree::WorkspaceNode<'_>],
+    grouped: &HashSet<&str>,
+    explicit: &HashMap<usize, Vec<usize>>,
+) -> Projection {
+    let n = nodes.len();
+    let explicit_child = explicit
+        .values()
+        .flatten()
+        .copied()
+        .collect::<HashSet<usize>>();
+    let mut parent_of = vec![None; n];
+    for (parent, kids) in explicit {
+        for kid in kids {
+            parent_of[*kid] = Some(*parent);
+        }
+    }
+
+    let mut depth = vec![0usize; n];
+    // BFS over explicit links from all display roots. Linked worktrees hang at
+    // depth 1 under their group root and are never explicit children.
+    let mut queue = Vec::<usize>::new();
+    let mut cursor = 0;
+    let mut seen_keys = HashSet::<&str>::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if explicit_child.contains(&index) || node.is_linked_worktree {
+            continue;
+        }
+        let key = node.worktree_key.filter(|key| grouped.contains(key));
+        if key.is_some_and(|key| !seen_keys.insert(key)) {
+            continue;
+        }
+        match key {
+            Some(key) => {
+                for (member, member_node) in nodes.iter().enumerate() {
+                    if !member_node.is_linked_worktree && member_node.worktree_key == Some(key) {
+                        depth[member] = 0;
+                        queue.push(member);
+                    }
+                }
+            }
+            None => {
+                depth[index] = 0;
+                queue.push(index);
+            }
+        }
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        if node.is_linked_worktree {
+            depth[index] = 1;
+        }
+    }
+    while cursor < queue.len() {
+        let parent = queue[cursor];
+        cursor += 1;
+        if let Some(kids) = explicit.get(&parent) {
+            for kid in kids {
+                depth[*kid] = depth[parent] + 1;
+                queue.push(*kid);
+            }
+        }
+    }
+
+    Projection {
+        parent_of,
+        depth,
+        aggregated: Vec::new(),
+        focused_index: None,
+    }
+}
+
+fn max_status(
+    a: crate::api::schema::AgentStatus,
+    b: crate::api::schema::AgentStatus,
+) -> crate::api::schema::AgentStatus {
+    if status_priority(b) > status_priority(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Postorder status aggregation: a node shows the priority maximum of itself,
+/// every explicit descendant, and (for a group root) its linked worktrees.
+fn aggregate_statuses(
+    snapshot: &ClientShellSnapshot,
+    nodes: &[crate::workspace_tree::WorkspaceNode<'_>],
+    grouped: &HashSet<&str>,
+    explicit: &HashMap<usize, Vec<usize>>,
+    depth: &[usize],
+) -> Vec<crate::api::schema::AgentStatus> {
+    let n = nodes.len();
+    let mut aggregated = snapshot
+        .workspaces
+        .iter()
+        .map(|workspace| workspace.agent_status)
+        .collect::<Vec<_>>();
+    let mut linked = HashMap::<&str, Vec<usize>>::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if node.is_linked_worktree {
+            if let Some(key) = node.worktree_key {
+                linked.entry(key).or_default().push(index);
+            }
+        }
+    }
+    // Children have greater depth than their parent, so descending depth gives
+    // a postorder where every child is aggregated before its parent.
+    let mut order = (0..n).collect::<Vec<_>>();
+    order.sort_by_key(|index| std::cmp::Reverse(depth[*index]));
+    for index in order {
+        let mut best = snapshot.workspaces[index].agent_status;
+        if let Some(kids) = explicit.get(&index) {
+            for kid in kids {
+                best = max_status(best, aggregated[*kid]);
+            }
+        }
+        if !nodes[index].is_linked_worktree {
+            if let Some(key) = nodes[index]
+                .worktree_key
+                .filter(|key| grouped.contains(key))
+            {
+                if let Some(members) = linked.get(key) {
+                    for member in members {
+                        best = max_status(best, snapshot.workspaces[*member].agent_status);
+                    }
+                }
+            }
+        }
+        aggregated[index] = best;
+    }
+    aggregated
+}
+
+/// Whether the node at `index` is collapsed: it has explicit children and its
+/// collapse key is present. Linked worktrees and leaves never collapse.
+fn node_is_collapsed(
+    snapshot: &ClientShellSnapshot,
+    explicit: &HashMap<usize, Vec<usize>>,
+    collapsed_groups: &HashSet<String>,
+    index: usize,
+) -> bool {
+    if explicit.get(&index).is_none() {
+        return false;
+    }
+    let Some(workspace) = snapshot.workspaces.get(index) else {
+        return false;
+    };
+    collapsed_groups.contains(&explicit_group_key(&workspace.workspace_id))
+}
+
+/// Appends `children` (display siblings) at `depth` and, recursively, their
+/// subtrees. The walk is iterative; a collapsed node hides every descendant
+/// except the focused one, which is emitted directly at its absolute depth.
+fn walk_children(
+    snapshot: &ClientShellSnapshot,
+    projection: &Projection,
+    explicit: &HashMap<usize, Vec<usize>>,
+    collapsed_groups: &HashSet<String>,
+    children: Vec<usize>,
+    depth: usize,
+    entries: &mut Vec<WorkspaceEntry>,
+) {
+    struct Frame {
+        members: Vec<usize>,
+        depth: usize,
+        next: usize,
+    }
+    let mut stack = vec![Frame {
+        members: children,
+        depth,
+        next: 0,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        if frame.next >= frame.members.len() {
+            stack.pop();
+            continue;
+        }
+        let index = frame.members[frame.next];
+        let depth = frame.depth;
+        frame.next += 1;
+        let last_child = frame.next >= frame.members.len();
+        entries.push(WorkspaceEntry {
+            index,
+            depth,
+            last_child,
+            status: projection.aggregated[index],
+        });
+        if node_is_collapsed(snapshot, explicit, collapsed_groups, index) {
+            if let Some(focused) = projection.focused_descendant(index) {
+                entries.push(WorkspaceEntry {
+                    index: focused,
+                    depth: projection.depth[focused],
+                    last_child: true,
+                    status: projection.aggregated[focused],
+                });
+            }
+            continue;
+        }
+        let kids = explicit.get(&index).cloned().unwrap_or_default();
+        if !kids.is_empty() {
+            stack.push(Frame {
+                members: kids,
+                depth: depth + 1,
+                next: 0,
+            });
+        }
+    }
+}
+
 pub(crate) fn workspace_entries(
     snapshot: &ClientShellSnapshot,
     collapsed_groups: &HashSet<String>,
@@ -502,6 +748,14 @@ pub(crate) fn workspace_entries(
     let nodes = workspace_tree_nodes(snapshot);
     let grouped = crate::workspace_tree::grouped_worktree_keys(&nodes);
     let explicit = crate::workspace_tree::explicit_children(&nodes);
+    let mut projection = project_tree(&nodes, &grouped, &explicit);
+    projection.focused_index = snapshot
+        .workspaces
+        .iter()
+        .position(|workspace| workspace.focused);
+    projection.aggregated =
+        aggregate_statuses(snapshot, &nodes, &grouped, &explicit, &projection.depth);
+
     let explicit_child = explicit
         .values()
         .flatten()
@@ -513,8 +767,9 @@ pub(crate) fn workspace_entries(
             members.entry(&worktree.key).or_default().push(index);
         }
     }
-    let mut emitted = HashSet::<&str>::new();
+
     let mut entries = Vec::new();
+    let mut emitted = HashSet::<&str>::new();
     for (index, workspace) in snapshot.workspaces.iter().enumerate() {
         if explicit_child.contains(&index) {
             continue;
@@ -526,14 +781,31 @@ pub(crate) fn workspace_entries(
         else {
             entries.push(WorkspaceEntry {
                 index,
-                indented: false,
+                depth: 0,
                 last_child: false,
+                status: projection.aggregated[index],
             });
-            if let Some(children) = explicit.get(&index) {
-                let collapsed =
-                    collapsed_groups.contains(&explicit_group_key(&workspace.workspace_id));
-                push_child_entries(snapshot, children.clone(), collapsed, &mut entries);
+            if node_is_collapsed(snapshot, &explicit, collapsed_groups, index) {
+                if let Some(focused) = projection.focused_descendant(index) {
+                    entries.push(WorkspaceEntry {
+                        index: focused,
+                        depth: projection.depth[focused],
+                        last_child: true,
+                        status: projection.aggregated[focused],
+                    });
+                }
+                continue;
             }
+            let children = explicit.get(&index).cloned().unwrap_or_default();
+            walk_children(
+                snapshot,
+                &projection,
+                &explicit,
+                collapsed_groups,
+                children,
+                1,
+                &mut entries,
+            );
             continue;
         };
         if !emitted.insert(&worktree.key) {
@@ -556,9 +828,31 @@ pub(crate) fn workspace_entries(
         for parent in &roots {
             entries.push(WorkspaceEntry {
                 index: *parent,
-                indented: false,
+                depth: 0,
                 last_child: false,
+                status: projection.aggregated[*parent],
             });
+        }
+        if collapsed_groups.contains(worktree.key.as_str()) {
+            if let Some(focused) = projection.focused_index {
+                let in_group = snapshot.workspaces[focused]
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|member| member.is_linked_worktree && member.key == worktree.key)
+                    || roots
+                        .iter()
+                        .any(|root| projection.focused_descendant(*root) == Some(focused));
+                let is_root = roots.contains(&focused);
+                if in_group && !is_root {
+                    entries.push(WorkspaceEntry {
+                        index: focused,
+                        depth: projection.depth[focused],
+                        last_child: true,
+                        status: projection.aggregated[focused],
+                    });
+                }
+            }
+            continue;
         }
         let children = group_members
             .iter()
@@ -572,35 +866,17 @@ pub(crate) fn workspace_entries(
                     .copied(),
             )
             .collect::<Vec<_>>();
-        push_child_entries(
+        walk_children(
             snapshot,
+            &projection,
+            &explicit,
+            collapsed_groups,
             children,
-            collapsed_groups.contains(&worktree.key),
+            1,
             &mut entries,
         );
     }
     entries
-}
-
-/// A collapsed group shows only its focused child, so focus stays visible.
-fn push_child_entries(
-    snapshot: &ClientShellSnapshot,
-    mut children: Vec<usize>,
-    collapsed: bool,
-    entries: &mut Vec<WorkspaceEntry>,
-) {
-    if collapsed {
-        children.retain(|child| snapshot.workspaces[*child].focused);
-        children.truncate(1);
-    }
-    let count = children.len();
-    for (position, child) in children.into_iter().enumerate() {
-        entries.push(WorkspaceEntry {
-            index: child,
-            indented: true,
-            last_child: position + 1 == count,
-        });
-    }
 }
 
 const EXPLICIT_GROUP_PREFIX: &str = "workspace-parent:";
@@ -632,11 +908,10 @@ pub(in crate::client::shell) fn has_explicit_children(
 ) -> bool {
     snapshot.workspaces.iter().any(|candidate| {
         candidate.parent_workspace_id.as_deref() == Some(workspace.workspace_id.as_str())
-    }) && workspace.parent_workspace_id.is_none()
-        && !workspace
-            .worktree
-            .as_ref()
-            .is_some_and(|worktree| worktree.is_linked_worktree)
+    }) && !workspace
+        .worktree
+        .as_ref()
+        .is_some_and(|worktree| worktree.is_linked_worktree)
 }
 
 pub(in crate::client::shell) fn parent_group_key(
@@ -722,44 +997,6 @@ pub(in crate::client::shell) fn render_parent_group_toggle(
     Some((toggle, key))
 }
 
-pub(in crate::client::shell) fn displayed_workspace_status(
-    snapshot: &ClientShellSnapshot,
-    workspace: &ClientShellWorkspace,
-    collapsed_groups: &HashSet<String>,
-) -> crate::api::schema::AgentStatus {
-    if collapsed_groups.is_empty() {
-        return workspace.agent_status;
-    }
-    let Some(key) = snapshot
-        .workspaces
-        .iter()
-        .position(|candidate| candidate.workspace_id == workspace.workspace_id)
-        .and_then(|index| parent_group_key(snapshot, index))
-    else {
-        return workspace.agent_status;
-    };
-    if !collapsed_groups.contains(&key) {
-        return workspace.agent_status;
-    }
-    let group_key = workspace
-        .worktree
-        .as_ref()
-        .map(|worktree| worktree.key.as_str());
-    snapshot
-        .workspaces
-        .iter()
-        .filter(|candidate| {
-            candidate.workspace_id == workspace.workspace_id
-                || candidate.parent_workspace_id.as_deref() == Some(workspace.workspace_id.as_str())
-                || candidate.worktree.as_ref().is_some_and(|member| {
-                    member.is_linked_worktree && Some(member.key.as_str()) == group_key
-                })
-        })
-        .map(|candidate| candidate.agent_status)
-        .max_by_key(|status| status_priority(*status))
-        .unwrap_or(workspace.agent_status)
-}
-
 /// Resolved rows of one workspace block in the spaces panel.
 pub(in crate::client::shell) struct WorkspaceRows {
     pub(in crate::client::shell) rows: Vec<Vec<crate::ui::ResolvedToken>>,
@@ -775,11 +1012,28 @@ impl WorkspaceRows {
     }
 }
 
+/// Two-space indent plus the branch connector of a first line at `depth` (≥ 1).
+fn tree_first_prefix(depth: usize, last_child: bool) -> String {
+    let mut prefix = "  ".repeat(depth - 1);
+    prefix.push_str(if last_child { "└ " } else { "├ " });
+    prefix
+}
+
+/// Continuation line: the connector is replaced by two spaces, leaving `2 × depth` spaces.
+fn tree_continuation_prefix(depth: usize) -> String {
+    "  ".repeat(depth)
+}
+
+/// The active non-first tab is drawn as a leaf child one level below the block.
+fn tree_tab_prefix(depth: usize) -> String {
+    format!("{}└ ", "  ".repeat(depth))
+}
+
 pub(in crate::client::shell) fn workspace_rows(
     labeled: super::labels::LabeledSnapshot<'_>,
     workspace_index: usize,
     status: crate::api::schema::AgentStatus,
-    indented: bool,
+    nested: bool,
     config: &SpacesSidebarConfig,
 ) -> WorkspaceRows {
     let Some(workspace) = labeled.snapshot.workspaces.get(workspace_index) else {
@@ -788,7 +1042,7 @@ pub(in crate::client::shell) fn workspace_rows(
             tab_row: None,
         };
     };
-    let fallback = if indented && !workspace.custom_label {
+    let fallback = if nested && !workspace.custom_label {
         workspace
             .branch
             .as_deref()
@@ -808,7 +1062,7 @@ pub(in crate::client::shell) fn workspace_rows(
             state_text: status_text(status),
             ahead_behind: workspace.git_ahead_behind,
             tokens: &token_values,
-            suppress_git_details: indented,
+            suppress_git_details: nested,
             symbol: facts.symbol,
             place: facts.place,
             app: facts.app,
@@ -869,37 +1123,26 @@ pub(in crate::client::shell) fn render_workspace_rows(
         }
         let mut x = area.x;
         if tab_row == Some(row_index) {
-            let prefix = match (entry.indented, entry.last_child) {
-                (false, _) => "   └─ ",
-                (true, true) => "        └─ ",
-                (true, false) => "   │    └─ ",
-            };
             x = put_segment(
                 buffer,
                 x,
                 y,
                 area.right(),
-                prefix,
+                &tree_tab_prefix(entry.depth),
                 Style::default().fg(palette.overlay0),
             );
-        } else if entry.indented {
+        } else if entry.depth > 0 {
             let prefix = if row_index == 0 {
-                if entry.last_child {
-                    "   └─ "
-                } else {
-                    "   ├─ "
-                }
-            } else if entry.last_child {
-                "        "
+                tree_first_prefix(entry.depth, entry.last_child)
             } else {
-                "   │    "
+                tree_continuation_prefix(entry.depth)
             };
             x = put_segment(
                 buffer,
                 x,
                 y,
                 area.right(),
-                prefix,
+                &prefix,
                 Style::default().fg(palette.overlay0),
             );
         } else if row_index == 0 {

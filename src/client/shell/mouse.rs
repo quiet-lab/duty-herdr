@@ -559,7 +559,7 @@ impl ClientShellState {
         })?;
         let next = entries.get(last_position + 1);
         if !next.is_some_and(|entry| {
-            entry.indented
+            entry.depth > 0
                 || last_hit.group_toggle.as_ref().is_some_and(|(_, key)| {
                     snapshot.workspaces[entry.index]
                         .worktree
@@ -640,42 +640,39 @@ impl ClientShellState {
                     == worktree_key
                 && worktree_key.is_some()
         };
-        let block_root_ids = snapshot
+        let nodes = super::sidebar::workspace_tree_nodes(snapshot);
+        let children = crate::workspace_tree::explicit_children(&nodes);
+        let source_index = snapshot
             .workspaces
             .iter()
-            .filter(|workspace| {
-                workspace.workspace_id == source.workspace_id || in_block(workspace)
-            })
-            .map(|workspace| workspace.workspace_id.as_str())
-            .collect::<HashSet<_>>();
-        let has_block = snapshot.workspaces.iter().any(|workspace| {
-            workspace.workspace_id != source.workspace_id
-                && (in_block(workspace)
-                    || workspace
-                        .parent_workspace_id
-                        .as_deref()
-                        .is_some_and(|parent| block_root_ids.contains(parent)))
-        });
+            .position(|workspace| workspace.workspace_id == source_workspace_id)?;
+        let block_roots = std::iter::once(source_index)
+            .chain(
+                snapshot
+                    .workspaces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, workspace)| {
+                        workspace.workspace_id != source_workspace_id && in_block(workspace)
+                    })
+                    .map(|(index, _)| index),
+            )
+            .collect::<Vec<_>>();
+        let mut block = Vec::new();
+        for root in &block_roots {
+            block.extend(crate::workspace_tree::subtree_indexes(&children, *root));
+        }
+        block.sort_unstable();
+        block.dedup();
+        let has_block = block.len() > 1;
         if source.worktree.is_none() && !has_block && insert_position == source_position {
             return None;
         }
 
         if source.worktree.is_some() || has_block {
-            let workspace_ids = std::iter::once(source.workspace_id.clone())
-                .chain(
-                    snapshot
-                        .workspaces
-                        .iter()
-                        .filter(|workspace| workspace.workspace_id != source.workspace_id)
-                        .filter(|workspace| {
-                            in_block(workspace)
-                                || workspace
-                                    .parent_workspace_id
-                                    .as_deref()
-                                    .is_some_and(|parent| block_root_ids.contains(parent))
-                        })
-                        .map(|workspace| workspace.workspace_id.clone()),
-                )
+            let workspace_ids = block
+                .iter()
+                .map(|index| snapshot.workspaces[*index].workspace_id.clone())
                 .collect::<Vec<_>>();
             if before_workspace_id.is_some_and(|target| workspace_ids.iter().any(|id| id == target))
             {

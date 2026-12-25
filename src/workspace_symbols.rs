@@ -773,8 +773,8 @@ tasks = ["o"]
         for (ws, number) in state.workspaces.iter_mut().zip([1, 5, 3, 4, 2]) {
             ws.id = id(number);
         }
-        for child in 1..=3 {
-            state.workspaces[child].parent_workspace_id = Some(id(1));
+        for ws in &mut state.workspaces[1..=3] {
+            ws.parent_workspace_id = Some(id(1));
         }
         // w4 already has its pair from the snapshot; w2 is a root.
         state.workspaces[3].assigned_tokens = Some(AssignedWorkspaceTokens {

@@ -818,7 +818,7 @@ fn mobile_items(
             } else {
                 palette.panel_bg
             };
-            let connector = if entry.indented {
+            let connector = if entry.depth > 0 {
                 if entry.last_child {
                     "└─ "
                 } else {
@@ -827,7 +827,7 @@ fn mobile_items(
             } else {
                 ""
             };
-            let fallback = if entry.indented && !workspace.custom_label {
+            let fallback = if entry.depth > 0 && !workspace.custom_label {
                 workspace
                     .branch
                     .as_deref()
@@ -840,7 +840,7 @@ fn mobile_items(
                 super::labels::LabeledSnapshot::new(endpoint.snapshot, Some(endpoint.labels))
                     .workspace_label(entry.index, fallback);
             let branch = workspace.branch.as_deref().unwrap_or("shell");
-            let detail_prefix = if entry.indented {
+            let detail_prefix = if entry.depth > 0 {
                 if entry.last_child {
                     "       "
                 } else {
@@ -896,7 +896,7 @@ fn mobile_items(
                         Span::styled(
                             crate::ui::truncate_end(
                                 &format!("{} · {name}", endpoint.label),
-                                usize::from(content_width.saturating_sub(if entry.indented {
+                                usize::from(content_width.saturating_sub(if entry.depth > 0 {
                                     8
                                 } else {
                                     5

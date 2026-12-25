@@ -32,8 +32,9 @@ pub(crate) fn grouped_worktree_keys<'a>(nodes: &[WorkspaceNode<'a>]) -> HashSet<
 }
 
 /// Index of the effective explicit parent. A link that breaks the tree
-/// invariants has no effect: a missing or self reference, a parent that has its
-/// own parent, a linked worktree parent, or a child inside a worktree group.
+/// invariants has no effect: a missing or self reference, a linked worktree
+/// parent, or a child inside a worktree group. A parent may itself have a
+/// parent at any depth.
 pub(crate) fn effective_parent_index(
     nodes: &[WorkspaceNode<'_>],
     grouped: &HashSet<&str>,
@@ -48,8 +49,7 @@ pub(crate) fn effective_parent_index(
         .iter()
         .position(|candidate| candidate.id == parent_id)?;
     let parent = &nodes[parent_index];
-    (parent_index != index && parent.parent_id.is_none() && !parent.is_linked_worktree)
-        .then_some(parent_index)
+    (parent_index != index && !parent.is_linked_worktree).then_some(parent_index)
 }
 
 /// Explicit children of each parent, in `state.workspaces` order.
@@ -67,7 +67,9 @@ pub(crate) fn explicit_children(nodes: &[WorkspaceNode<'_>]) -> HashMap<usize, V
     children
 }
 
-/// Indices whose link has no effect and must be cleared.
+/// Indices whose link has no effect and must be cleared: missing or self
+/// parent, a linked worktree in child or parent role, or a worktree group root
+/// kept as a child. Cycles are resolved instead during restore.
 pub(crate) fn invalid_parent_links(nodes: &[WorkspaceNode<'_>]) -> Vec<usize> {
     let grouped = grouped_worktree_keys(nodes);
     (0..nodes.len())
@@ -76,6 +78,80 @@ pub(crate) fn invalid_parent_links(nodes: &[WorkspaceNode<'_>]) -> Vec<usize> {
                 && effective_parent_index(nodes, &grouped, *index).is_none()
         })
         .collect()
+}
+
+/// Indices to detach while restoring a snapshot. Hard-invalid links are cleared
+/// first; otherwise the link is considered in `state.workspaces` order and kept
+/// unless it would close a cycle among already-accepted links. The result is a
+/// deterministic acyclic forest, so restoring damaged snapshots never loops.
+pub(crate) fn invalid_parent_links_for_restore(nodes: &[WorkspaceNode<'_>]) -> Vec<usize> {
+    let grouped = grouped_worktree_keys(nodes);
+    let parent_index_by_id = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.id, index))
+        .collect::<HashMap<_, _>>();
+    let mut accepted = HashMap::<usize, usize>::new();
+    let mut detached = Vec::new();
+    for index in 0..nodes.len() {
+        let node = &nodes[index];
+        let Some(parent_id) = node.parent_id else {
+            continue;
+        };
+        if node.is_linked_worktree || node.worktree_key.is_some_and(|key| grouped.contains(key)) {
+            detached.push(index);
+            continue;
+        }
+        let Some(&parent_index) = parent_index_by_id.get(parent_id) else {
+            detached.push(index);
+            continue;
+        };
+        if parent_index == index || nodes[parent_index].is_linked_worktree {
+            detached.push(index);
+            continue;
+        }
+        let mut current = Some(parent_index);
+        let mut seen = HashSet::new();
+        let mut closes_cycle = false;
+        while let Some(ancestor) = current {
+            if ancestor == index {
+                closes_cycle = true;
+                break;
+            }
+            if !seen.insert(ancestor) {
+                closes_cycle = true;
+                break;
+            }
+            current = accepted.get(&ancestor).copied();
+        }
+        if closes_cycle {
+            detached.push(index);
+            continue;
+        }
+        accepted.insert(index, parent_index);
+    }
+    detached
+}
+
+/// Whether assigning `parent` as the parent of `child` (or of the new node
+/// when `child` is `None`) would close a cycle. The walk is iterative and
+/// guards against pre-existing cycles in corrupted data: reaching the moved
+/// node or a repeated other id both refuse the link.
+fn would_create_cycle(nodes: &[WorkspaceNode<'_>], child: Option<usize>, parent: usize) -> bool {
+    let mut visited = HashSet::new();
+    let mut current = Some(parent);
+    while let Some(index) = current {
+        if child == Some(index) {
+            return true;
+        }
+        if !visited.insert(index) {
+            return true;
+        }
+        current = nodes[index]
+            .parent_id
+            .and_then(|parent_id| nodes.iter().position(|node| node.id == parent_id));
+    }
+    false
 }
 
 /// Why a parent link is refused: the API error code and message.
@@ -91,10 +167,10 @@ pub(crate) fn parent_link_error(
             "a workspace cannot be its own parent",
         ));
     }
-    if parent_node.parent_id.is_some() {
+    if would_create_cycle(nodes, child, parent) {
         return Some((
-            "workspace_parent_nested",
-            "the parent workspace already has a parent; only one nesting level is supported",
+            "workspace_parent_cycle",
+            "assigning this parent would create a cycle",
         ));
     }
     if parent_node.is_linked_worktree {
@@ -117,15 +193,6 @@ pub(crate) fn parent_link_error(
         return Some((
             "workspace_parent_worktree_group",
             "the root of a worktree group cannot have a parent",
-        ));
-    }
-    if nodes
-        .iter()
-        .any(|candidate| candidate.parent_id == Some(child_node.id))
-    {
-        return Some((
-            "workspace_parent_nested",
-            "the workspace already has children; only one nesting level is supported",
         ));
     }
     None
@@ -151,6 +218,22 @@ struct RootUnit {
     members: Vec<usize>,
 }
 
+/// Source and all of its explicit descendants (any depth) in
+/// `state.workspaces` order. The walk is iterative.
+pub(crate) fn subtree_indexes(children: &HashMap<usize, Vec<usize>>, source: usize) -> Vec<usize> {
+    let mut members = vec![source];
+    let mut cursor = 0;
+    while cursor < members.len() {
+        if let Some(kids) = children.get(&members[cursor]) {
+            members.extend(kids.iter().copied());
+        }
+        cursor += 1;
+    }
+    members.sort_unstable();
+    members.dedup();
+    members
+}
+
 fn root_units(
     nodes: &[WorkspaceNode<'_>],
     grouped: &HashSet<&str>,
@@ -171,7 +254,7 @@ fn root_units(
         if key.is_some_and(|key| !seen_keys.insert(key)) {
             continue;
         }
-        let mut members = match key {
+        let anchors = match key {
             Some(key) => nodes
                 .iter()
                 .enumerate()
@@ -180,14 +263,12 @@ fn root_units(
                 .collect::<Vec<_>>(),
             None => vec![index],
         };
-        let explicit = members
-            .iter()
-            .filter_map(|member| children.get(member))
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>();
-        members.extend(explicit);
+        let mut members = Vec::new();
+        for anchor in &anchors {
+            members.extend(subtree_indexes(children, *anchor));
+        }
         members.sort_unstable();
+        members.dedup();
         units.push(RootUnit {
             anchor: index,
             members,
@@ -257,13 +338,14 @@ pub(crate) fn plan_workspace_move(
             })
     };
     if let Some(siblings) = siblings {
-        return plan_child_move(nodes, source_index, &siblings, placement);
+        return plan_child_move(nodes, &children, source_index, &siblings, placement);
     }
     plan_root_move(nodes, source_index, &grouped, &children, placement)
 }
 
 fn plan_child_move(
     nodes: &[WorkspaceNode<'_>],
+    children: &HashMap<usize, Vec<usize>>,
     source_index: usize,
     siblings: &[usize],
     placement: &WorkspaceMovePlacement,
@@ -277,7 +359,13 @@ fn plan_child_move(
         .copied()
         .filter(|index| *index != source_index)
         .collect::<Vec<_>>();
+    let block = subtree_indexes(children, source_index);
     let dest = destination(placement, position, siblings.len(), |target| {
+        if target != source && block.iter().any(|index| nodes[*index].id == target) {
+            return Err(WorkspaceMoveError(format!(
+                "workspace {target} moves together with workspace {source}"
+            )));
+        }
         remaining
             .iter()
             .position(|index| nodes[*index].id == target)
@@ -290,13 +378,23 @@ fn plan_child_move(
     let Some(dest) = dest else {
         return Ok(None);
     };
-    let insert_index = match remaining.get(dest) {
-        Some(next) => *next,
-        None => remaining.last().map_or(source_index, |last| *last + 1),
-    };
-    Ok(Some(Method::WorkspaceMove(WorkspaceMoveParams {
-        workspace_id: source.to_owned(),
-        insert_index,
+    if block.len() == 1 {
+        let insert_index = match remaining.get(dest) {
+            Some(next) => *next,
+            None => remaining.last().map_or(source_index, |last| *last + 1),
+        };
+        return Ok(Some(Method::WorkspaceMove(WorkspaceMoveParams {
+            workspace_id: source.to_owned(),
+            insert_index,
+        })));
+    }
+    let before_workspace_id = remaining.get(dest).map(|index| nodes[*index].id.to_owned());
+    Ok(Some(Method::WorkspaceMoveBlock(WorkspaceMoveBlockParams {
+        workspace_ids: block
+            .iter()
+            .map(|index| nodes[*index].id.to_owned())
+            .collect(),
+        before_workspace_id,
     })))
 }
 
@@ -451,12 +549,26 @@ mod tests {
             child("c1", "p"),
             child("missing", "gone"),
             child("self", "self"),
-            child("nested", "c1"),
+            child("grand", "c1"),
         ];
         let children = explicit_children(&nodes);
-        assert_eq!(children.len(), 1);
+        assert_eq!(children.len(), 2);
         assert_eq!(children[&1], vec![0, 2]);
-        assert_eq!(invalid_parent_links(&nodes), vec![3, 4, 5]);
+        assert_eq!(children[&2], vec![5]);
+        assert_eq!(invalid_parent_links(&nodes), vec![3, 4]);
+    }
+
+    #[test]
+    fn effective_parent_allows_arbitrary_depth() {
+        let nodes = [root("a"), child("b", "a"), child("c", "b"), child("d", "c")];
+        let grouped = HashSet::new();
+        assert_eq!(effective_parent_index(&nodes, &grouped, 1), Some(0));
+        assert_eq!(effective_parent_index(&nodes, &grouped, 2), Some(1));
+        assert_eq!(effective_parent_index(&nodes, &grouped, 3), Some(2));
+        assert_eq!(explicit_children(&nodes)[&0], vec![1]);
+        assert_eq!(explicit_children(&nodes)[&1], vec![2]);
+        assert_eq!(explicit_children(&nodes)[&2], vec![3]);
+        assert!(invalid_parent_links(&nodes).is_empty());
     }
 
     #[test]
@@ -493,15 +605,43 @@ mod tests {
             parent_link_error(&nodes, child, parent).map(|(code, _)| code)
         };
         assert_eq!(code(Some(4), 4), Some("workspace_parent_self"));
-        assert_eq!(code(Some(4), 1), Some("workspace_parent_nested"));
-        assert_eq!(code(Some(0), 4), Some("workspace_parent_nested"));
         assert_eq!(code(Some(4), 3), Some("workspace_parent_worktree_child"));
         assert_eq!(code(Some(3), 4), Some("workspace_parent_worktree_child"));
         assert_eq!(code(Some(2), 4), Some("workspace_parent_worktree_group"));
         assert_eq!(code(Some(4), 0), None);
         assert_eq!(code(Some(4), 2), None);
+        assert_eq!(
+            code(Some(4), 1),
+            None,
+            "a parent with its own parent is allowed"
+        );
+        assert_eq!(code(Some(0), 1), Some("workspace_parent_cycle"));
         assert_eq!(code(None, 0), None);
-        assert_eq!(code(None, 1), Some("workspace_parent_nested"));
+        assert_eq!(code(None, 1), None);
+    }
+
+    #[test]
+    fn parent_link_errors_refuse_cycles_at_any_depth() {
+        let nodes = [root("a"), child("b", "a"), child("c", "b"), child("d", "c")];
+        let code = |child: Option<usize>, parent: usize| {
+            parent_link_error(&nodes, child, parent).map(|(code, _)| code)
+        };
+        // Assigning a to its own descendant closes a cycle.
+        assert_eq!(code(Some(0), 3), Some("workspace_parent_cycle"));
+        assert_eq!(code(Some(1), 3), Some("workspace_parent_cycle"));
+        // Deep nesting without a cycle is allowed.
+        assert_eq!(code(Some(3), 2), None);
+        assert_eq!(code(Some(3), 1), None);
+    }
+
+    #[test]
+    fn restore_detaches_cycles_deterministically_in_workspace_order() {
+        // A <-> B with order A, B: A->B accepted first, B->A closes a cycle.
+        let nodes = [child("a", "b"), child("b", "a")];
+        assert_eq!(invalid_parent_links_for_restore(&nodes), vec![1]);
+        // A -> B -> C -> A with order A, B, C: C->A is dropped.
+        let nodes = [child("a", "b"), child("b", "c"), child("c", "a")];
+        assert_eq!(invalid_parent_links_for_restore(&nodes), vec![2]);
     }
 
     #[test]
@@ -658,6 +798,70 @@ mod tests {
         assert_eq!(
             moved(&nodes, "two", WorkspaceMovePlacement::Up),
             ["repo", "two", "one"]
+        );
+    }
+
+    #[test]
+    fn root_with_deep_subtree_moves_as_one_block() {
+        let nodes = [root("a"), child("b", "a"), child("c", "b"), root("x")];
+        assert_eq!(
+            moved(&nodes, "a", WorkspaceMovePlacement::After("x".into())),
+            ["x", "a", "b", "c"]
+        );
+        assert_eq!(
+            moved(&nodes, "x", WorkspaceMovePlacement::Before("a".into())),
+            ["x", "a", "b", "c"]
+        );
+        let method = plan_workspace_move(&nodes, "a", &WorkspaceMovePlacement::After("x".into()))
+            .unwrap()
+            .unwrap();
+        let Method::WorkspaceMoveBlock(params) = &method else {
+            panic!("expected a block move, got {method:?}");
+        };
+        assert_eq!(params.workspace_ids, ["a", "b", "c"]);
+        assert_eq!(params.before_workspace_id, None);
+    }
+
+    #[test]
+    fn nested_child_moves_with_its_subtree_as_one_block() {
+        let nodes = [root("p"), child("b", "p"), child("c", "b"), child("e", "p")];
+        assert_eq!(
+            moved(&nodes, "b", WorkspaceMovePlacement::After("e".into())),
+            ["p", "e", "b", "c"]
+        );
+        let method = plan_workspace_move(&nodes, "b", &WorkspaceMovePlacement::Down)
+            .unwrap()
+            .unwrap();
+        let Method::WorkspaceMoveBlock(params) = &method else {
+            panic!("expected a block move, got {method:?}");
+        };
+        assert_eq!(params.workspace_ids, ["b", "c"]);
+        assert_eq!(params.before_workspace_id, None);
+    }
+
+    #[test]
+    fn nested_child_move_rejects_targets_inside_the_block_and_other_levels() {
+        let nodes = [
+            root("p"),
+            child("b", "p"),
+            child("c", "b"),
+            child("e", "p"),
+            root("q"),
+            child("other", "q"),
+        ];
+        assert!(
+            plan_workspace_move(&nodes, "b", &WorkspaceMovePlacement::After("c".into())).is_err()
+        );
+        assert!(
+            plan_workspace_move(&nodes, "b", &WorkspaceMovePlacement::Before("b".into())).is_err()
+        );
+        assert!(
+            plan_workspace_move(&nodes, "b", &WorkspaceMovePlacement::Before("other".into()))
+                .is_err()
+        );
+        assert!(
+            plan_workspace_move(&nodes, "e", &WorkspaceMovePlacement::After("other".into()))
+                .is_err()
         );
     }
 }
