@@ -297,7 +297,7 @@ fn tab_strip_keeps_theme_colors_without_tab_bar_config() {
     let (state, buffer) = compose_buffer(&config, two_tab_snapshot(false));
     let palette = &state.config.palette;
     let (fg, bg, _) = tab_cell(&state, &buffer, 0);
-    assert_eq!((fg, bg), (panel_contrast_fg(palette), palette.accent));
+    assert_eq!((fg, bg), (palette.accent_foreground(), palette.accent));
     let (fg, bg, _) = tab_cell(&state, &buffer, 1);
     assert_eq!((fg, bg), (palette.overlay0, palette.surface0));
 }
@@ -375,5 +375,5 @@ inactive = { bg = "#102030", bold = true }
         .modifier
         .contains(ratatui::style::Modifier::BOLD));
     let (fg, bg, _) = tab_cell(&state, &buffer, 0);
-    assert_eq!((fg, bg), (panel_contrast_fg(palette), palette.accent));
+    assert_eq!((fg, bg), (palette.accent_foreground(), palette.accent));
 }

@@ -262,13 +262,6 @@ fn status_color(
     }
 }
 
-fn panel_contrast_fg(palette: &Palette) -> ratatui::style::Color {
-    match palette.panel_bg {
-        ratatui::style::Color::Reset => palette.surface_dim,
-        color => color,
-    }
-}
-
 /// Converts the shell chrome `buffer` into a frame with the pane surface `source`
 /// placed at `area`.
 ///
