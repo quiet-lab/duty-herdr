@@ -765,3 +765,76 @@ fn tab_management_commands_work() {
 
     cleanup_spawned_herdr(herdr, base);
 }
+
+#[test]
+fn workspace_tree_supports_deep_chains_and_refuses_cycles() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+
+    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+
+    let mkdir = |name: &str| {
+        let dir = base.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir.display().to_string()
+    };
+    let a_dir = mkdir("a");
+    let b_dir = mkdir("b");
+    let c_dir = mkdir("c");
+
+    let a = run_cli_json(&socket_path, &["workspace", "create", "--cwd", &a_dir]);
+    let a_id = a["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let b = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--parent", &a_id, "--cwd", &b_dir],
+    );
+    let b_id = b["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(b["result"]["workspace"]["parent_workspace_id"], a_id);
+
+    // The third level must be accepted without `workspace_parent_nested`.
+    let c = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--parent", &b_id, "--cwd", &c_dir],
+    );
+    assert_eq!(c["result"]["workspace"]["parent_workspace_id"], b_id);
+    let c_id = c["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let listed = run_cli_json(&socket_path, &["workspace", "list"]);
+    let link = |id: &str| {
+        listed["result"]["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ws| ws["workspace_id"] == id)
+            .and_then(|ws| ws.get("parent_workspace_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    assert_eq!(link(&a_id), None);
+    assert_eq!(link(&b_id).as_deref(), Some(a_id.as_str()));
+    assert_eq!(link(&c_id).as_deref(), Some(b_id.as_str()));
+
+    // Making a the child of its own grandchild closes a cycle.
+    let cyclic = run_cli(
+        &socket_path,
+        &["workspace", "set-parent", &a_id, "--parent", &c_id],
+    );
+    assert_eq!(cyclic.status.code(), Some(1));
+    let err: serde_json::Value = serde_json::from_slice(&cyclic.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "workspace_parent_cycle");
+
+    cleanup_spawned_herdr(herdr, base);
+}
