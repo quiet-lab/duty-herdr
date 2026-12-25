@@ -670,16 +670,9 @@ impl ClientShellState {
         }
 
         if source.worktree.is_some() || has_block {
-            let workspace_ids = std::iter::once(source_workspace_id.to_owned())
-                .chain(
-                    block
-                        .iter()
-                        .copied()
-                        .filter(|index| {
-                            snapshot.workspaces[*index].workspace_id != source_workspace_id
-                        })
-                        .map(|index| snapshot.workspaces[index].workspace_id.clone()),
-                )
+            let workspace_ids = block
+                .iter()
+                .map(|index| snapshot.workspaces[*index].workspace_id.clone())
                 .collect::<Vec<_>>();
             if before_workspace_id.is_some_and(|target| workspace_ids.iter().any(|id| id == target))
             {

@@ -581,3 +581,66 @@ fn root_drag_moves_worktree_group_with_deep_subtree() {
             )
     ));
 }
+
+#[test]
+fn root_drag_preserves_snapshot_order_when_child_precedes_parent() {
+    // C(parent→P) then P then X. Block [C,P] — child C has smaller index.
+    // Old code put source first → ["P","C"]; spec says snapshot order → ["C","P"].
+    let projected = tree(
+        vec![
+            ws("c", Some("p"), AgentStatus::Idle, false, None, None),
+            ws("p", None, AgentStatus::Idle, false, None, None),
+            ws("x", None, AgentStatus::Idle, false, None, None),
+        ],
+        None,
+    );
+    let (mut state, _) = composed(projected);
+    let p = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|hit| hit.workspace_id == "p")
+        .expect("p hit")
+        .rect;
+    let x = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|hit| hit.workspace_id == "x")
+        .expect("x hit")
+        .rect;
+    let mouse = |kind, column, row| {
+        RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+    state.handle_raw_events(vec![mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        p.x + 2,
+        p.y,
+    )]);
+    state.handle_raw_events(vec![mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        x.x + 2,
+        x.bottom(),
+    )]);
+    let moved = state.handle_raw_events(vec![mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        x.x + 2,
+        x.bottom(),
+    )]);
+    // Red: old code emits ["p","c"]. Green: snapshot order ["c","p"].
+    assert!(matches!(
+        &moved.actions[..],
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(
+                &request.method,
+                crate::api::schema::Method::WorkspaceMoveBlock(params)
+                    if params.workspace_ids == ["c", "p"]
+                        && params.before_workspace_id.is_none()
+            )
+    ));
+}

@@ -814,7 +814,7 @@ fn workspace_drag_moves_parent_worktree_as_one_block_and_rejects_child() {
             assert!(matches!(moved.actions.as_slice(),
                 [ClientShellAction::Endpoint { request, .. }]
                     if matches!(&request.method, crate::api::schema::Method::WorkspaceMoveBlock(params)
-                        if params.workspace_ids == ["ws_duplicate", "ws_1", "ws_child"] && params.before_workspace_id.is_none())));
+                        if params.workspace_ids == ["ws_1", "ws_child", "ws_duplicate"] && params.before_workspace_id.is_none())));
         } else {
             assert!(matches!(moved.actions.as_slice(),
                 [ClientShellAction::Endpoint { request, .. }]
