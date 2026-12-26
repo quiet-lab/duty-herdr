@@ -255,16 +255,20 @@ function resolveV2Root(context, sessionID) {
     let current = sessionID;
     while (typeof current === "string" && current && !seen.has(current)) {
       seen.add(current);
-      let parentID;
-      if (v2Sessions.has(current)) {
-        parentID = v2Sessions.get(current);
-      } else {
+      let parentID = v2Sessions.get(current);
+      if (typeof parentID !== "string" || !parentID) {
+        v2Sessions.delete(current);
         const session = yield* context.session.get({ sessionID: current }).pipe(
           Effect.catchCause(() => Effect.succeed(undefined)),
         );
         if (!session || session.id !== current) return;
         parentID = session.parentID;
-        v2Sessions.set(current, parentID);
+        if (typeof parentID === "string" && parentID) {
+          v2Sessions.set(current, parentID);
+        } else {
+          v2Sessions.delete(current);
+          parentID = undefined;
+        }
       }
       if (!parentID) return current;
       current = parentID;
@@ -280,7 +284,12 @@ function handleV2Event(context, event) {
       : data?.sessionID;
     if (event?.type === "session.created") {
       if (typeof sessionID === "string" && sessionID) {
-        v2Sessions.set(sessionID, data.parentID);
+        const parentID = data?.parentID;
+        if (typeof parentID === "string" && parentID) {
+          v2Sessions.set(sessionID, parentID);
+        } else {
+          v2Sessions.delete(sessionID);
+        }
       }
       return;
     }

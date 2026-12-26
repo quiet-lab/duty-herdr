@@ -530,19 +530,21 @@ impl TerminalState {
     ) -> TerminalStateMutation {
         // An active native status owns presentation, but process evidence is
         // still recorded: identification continues and full-lifecycle reports
-        // are routed by the live process. Only a program status observed after
-        // this observation may not be cleared by it.
-        let program_status_newer_than_observation =
-            self.program_status_observed_at.is_some_and(|at| at > now);
+        // are routed by the live process. An observation older than the active
+        // native status must not clear it, release the pane, or change the hook
+        // authority or session.
+        if self.program_status_active()
+            && self.program_status_observed_at.is_some_and(|at| at > now)
+        {
+            return TerminalStateMutation::default();
+        }
         let previous_agent_label = self.effective_agent_label().map(str::to_string);
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
         let previous_detected_agent = self.detected_agent;
         let previous_session = self.current_session_identity_for_persistence();
-        let program_exited = process_exited
-            && self.program_status_active()
-            && !program_status_newer_than_observation;
+        let program_exited = process_exited && self.program_status_active();
         if program_exited {
             self.reset_program_status_at(now);
         }
@@ -2779,6 +2781,84 @@ mod tests {
 
         imported.set_detected_state(Some(Agent::Codex), AgentState::Working);
         assert_eq!(imported.effective_known_agent(), Some(Agent::Codex));
+    }
+
+    #[test]
+    fn program_status_is_not_released_by_a_stale_process_exit_observation() {
+        // The only entry point that accepts a detector observation timestamp is
+        // this internal method: the public detection and process APIs stamp
+        // observations with Instant::now(), so the report-versus-observation
+        // race (older detector observation arriving after a newer OSC 7501
+        // status) cannot be driven through them.
+        let base = Instant::now();
+        let stale_observation = base;
+        let native_status_at = base + Duration::from_secs(1);
+        let later_observation = base + Duration::from_secs(2);
+        let mut terminal = test_terminal();
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        let session_path = test_session_path("native-status-stale-observation-pi.jsonl");
+        let session_ref = crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap();
+        terminal.set_hook_authority_at(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            Some(session_ref.clone()),
+            Some(1),
+            native_status_at,
+        );
+        terminal.set_program_status_at(
+            Some(ProgramStatus {
+                state: AgentState::Blocked,
+                agent: Some(Agent::Pi),
+            }),
+            native_status_at,
+        );
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:pi".into(),
+            agent: "pi".into(),
+            session_ref,
+        });
+        let authority_before = terminal.hook_authority.clone();
+        let persisted_before = terminal.persisted_agent_session.clone();
+        let detected_before = terminal.detected_agent;
+        let state_before = terminal.state;
+        let label_before = terminal.effective_agent_label().map(str::to_string);
+
+        let stale = terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Pi),
+            AgentState::Idle,
+            false,
+            false,
+            false,
+            true,
+            stale_observation,
+        );
+
+        assert_eq!(stale, TerminalStateMutation::default());
+        assert!(terminal.program_status_active());
+        assert_eq!(terminal.state, state_before);
+        assert_eq!(terminal.effective_agent_label(), label_before.as_deref());
+        assert_eq!(terminal.detected_agent, detected_before);
+        assert_eq!(terminal.hook_authority, authority_before);
+        assert_eq!(terminal.persisted_agent_session, persisted_before);
+
+        let exit = terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Pi),
+            AgentState::Idle,
+            false,
+            false,
+            false,
+            true,
+            later_observation,
+        );
+
+        assert!(exit.agent_released);
+        assert!(!terminal.program_status_active());
+        assert_eq!(terminal.detected_agent, None);
+        assert!(terminal.hook_authority.is_none());
+        assert!(terminal.persisted_agent_session.is_none());
+        assert_eq!(terminal.state, AgentState::Idle);
     }
 
     #[test]

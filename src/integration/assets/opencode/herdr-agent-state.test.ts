@@ -454,6 +454,27 @@ test("V2 child events report their root and deduplicate the incoming child id", 
   expect(requestSeq(requests[2])).toBeLessThan(requestSeq(requests[3]) as number);
 });
 
+test("V2 session.created without parentID resolves the root through session.get", async () => {
+  const driver = fakeV2Context(new Map([
+    ["root", { id: "root" }],
+    ["child", { id: "child", parentID: "root" }],
+  ]));
+  await loadV2Plugin(["run"], driver.context);
+
+  driver.emit(v2Event("session.created", "child"));
+  driver.emit(v2Event("session.execution.started", "child"));
+  await waitForRequestCount(2);
+
+  expect(driver.getCalls).toEqual(["child", "root"]);
+  expect(requests.map(requestMethod)).toEqual([
+    "pane.report_agent_session",
+    "pane.report_agent",
+  ]);
+  expect(requests.map(requestSessionID)).toEqual(["root", "root"]);
+  expect(requestParam(requests[0], "session_start_source")).toBe("startup");
+  expect(requestState(requests[1])).toBe("working");
+});
+
 test("V2 deleted sessions discard cached ancestry", async () => {
   const driver = fakeV2Context(new Map([
     ["root", { id: "root" }],
@@ -630,6 +651,7 @@ test("V2 effect excludes shared servers, TUI workers, and legacy Mini", async ()
     [],
     ["serve"],
     ["serve", "--service"],
+    ["serve", "--stdio", "--service"],
     ["web"],
     ["attach", "http://localhost:4096"],
     ["run", "--attach", "http://localhost:4096"],

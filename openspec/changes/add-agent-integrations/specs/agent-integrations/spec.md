@@ -71,7 +71,7 @@
 - **THEN** прежние методы, поля и переходы V1 остаются совместимыми, включая последовательности state-only отчётов V1 server hooks без предварительного session-отчёта; живой V1 probe не требуется
 
 ### Requirement: AIR-4. Server plugin локального lifecycle OpenCode
-V2 server plugin SHALL для `opencode run`/`mini --standalone` на первом поддерживаемом state-bearing событии с идентификатором сессии сообщать корневую сессию через `pane.report_agent_session` с `session_start_source=startup` и `seq` общего счётчика, меньшим `seq` первого state-отчёта, не позже него. Legacy `--mini` — V1 compatibility без V2-гарантий. V1 hooks MUST сохранять state-only отчёты; без плагина или сессии MUST сохраняться fallback. Применение/authority — `agent-session-authority`.
+V2 server plugin SHALL для `opencode run`, `mini --standalone` и их приватного сервера `serve --stdio` без `--service` на первом state-bearing событии с идентификатором сессии сообщать корневую сессию через `pane.report_agent_session` (`session_start_source=startup`, `seq` меньше `seq` первого state-отчёта). Legacy `--mini` — V1 compatibility без V2-гарантий. V1 hooks MUST сохранять state-only отчёты; без плагина или сессии — fallback. Применение/authority — `agent-session-authority`.
 
 #### Scenario: Локальный lifecycle сообщает сессию с распознанным источником
 - **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс с argv `opencode run` или `opencode mini --standalone`
@@ -82,6 +82,11 @@ V2 server plugin SHALL для `opencode run`/`mini --standalone` на перво
 - **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), процесс с argv `opencode run` или `opencode mini --standalone` и обработанное первое state-bearing событие новой сессии
 - **WHEN** публичная точка входа V2 server plugin получает повторное поддерживаемое state-bearing событие с тем же идентификатором сессии
 - **THEN** fake socket содержит один `pane.report_agent_session` с идентификатором корневой сессии и `session_start_source=startup`, повторное событие не отправляет новый session-отчёт и не заменяет сессию
+
+#### Scenario: Приватный сервер serve --stdio входит в локальный lifecycle
+- **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс с argv `["bun","/$bunfs/root/opencode","serve","--stdio","--port","0"]` — приватный локальный сервер 2.2.0 без `--service` для `opencode run` или `opencode mini --standalone`
+- **WHEN** публичная точка входа V2 server plugin получает первое поддерживаемое state-bearing событие новой сессии с идентификатором сессии
+- **THEN** fake socket получает `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `agent_session_id` корневой сессии, `session_start_source=startup` и `seq`, меньшим `seq` первого state-отчёта этой сессии, раньше `pane.report_agent` с первым state-отчётом этой сессии, как в AIR-4
 
 ### Requirement: AIR-4A. Дочерняя сессия в локальном lifecycle
 Для state-bearing события дочерней сессии V2 server plugin SHALL сообщать корневую сессию: session-отчёт MUST содержать `agent_session_id` корневой сессии, `session_start_source=startup` и `seq` общего счётчика меньше `seq` первого state-отчёта; дедупликация MUST идти по входящему идентификатору; повтор MUST NOT создавать session-отчёт, дочерняя сессия MUST NOT заменять корневую. State-отчёт SHALL быть только для события с состоянием. При неизвестном корне оба отчёта MUST NOT отправляться.
@@ -97,7 +102,7 @@ V2 server plugin SHALL для `opencode run`/`mini --standalone` на перво
 - **THEN** fake socket не получает session- и state-отчётов для этого события, а дочерний идентификатор не сообщается
 
 #### Scenario: Общие серверы и TUI не входят в локальный lifecycle
-- **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс `serve`, `web`, `attach` или TUI-worker
+- **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс: общий `serve` без `--stdio`, `serve --service`, `web`, `attach` или TUI-worker
 - **WHEN** публичная точка входа V2 server plugin получает поддерживаемые события сессии
 - **THEN** server plugin не отправляет session- и state-отчёты, а выбор корневой сессии остаётся у TUI-плагина
 
