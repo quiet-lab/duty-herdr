@@ -20,11 +20,11 @@
 - **THEN** после первого вызова `integration.list` сообщает для OpenCode `state="current"`, `herdr integration status` показывает `current (v14)`, файлы трёх ассетов содержат маркер версии v14, а повторный вызов не дублирует регистрации в `tui.jsonc`/`tui.json`/`cli.json`, не меняет чужие файлы и оставляет состояние `current`
 
 ### Requirement: AIR-2. Сохранение конфигурации и форм контракта интеграций
-Установка и обновление OpenCode SHALL сохранять чужие плагины, опции и JSONC и при ошибке конфигурации MUST NOT менять байты файлов ассетов и конфигурации; удаление при валидной конфигурации SHALL убирать только записи и файлы Herdr; 17 целей CLI/API, три значения `state`, обязательные поля ответов и замороженные формы API/CLI MUST сохраняться.
+Установка и повторная установка `herdr integration install opencode` поверх прежней установки OpenCode SHALL сохранять чужие плагины, опции и JSONC и при ошибке конфигурации MUST NOT менять байты файлов ассетов и конфигурации; удаление при валидной конфигурации SHALL убирать только записи и файлы Herdr; 17 целей CLI/API, три значения `state`, обязательные поля ответов и замороженные формы API/CLI MUST сохраняться.
 
-#### Scenario: Чужие плагины, опции и JSONC сохраняются при установке и обновлении
+#### Scenario: Чужие плагины, опции и JSONC сохраняются при установке и повторной установке
 - **GIVEN** изолированный конфигурационный каталог OpenCode содержит `tui.jsonc` или `tui.json` с комментариями, чужими плагинами и опциями, `cli.json` с чужими плагинами и настройками, а при наличии `tui.json`/`kv.json` действует отложенная регистрация V2
-- **WHEN** выполняются установка актуальной версии и обновление прежней установки
+- **WHEN** выполняется `herdr integration install opencode`, затем повторный `herdr integration install opencode` поверх прежней установки
 - **THEN** чужие записи, опции и комментарии сохраняются, записи Herdr добавляются или заменяются без дублей, а отложенная регистрация сохраняется
 
 #### Scenario: Удаление при валидной конфигурации убирает только записи Herdr
@@ -34,7 +34,7 @@
 
 #### Scenario: Ошибка конфигурации не меняет файлы установки
 - **GIVEN** в изолированном каталоге уже лежат ассеты прежней установки и конфигурация с ошибкой: невалидный JSON, не-массив `plugin`/`plugins`, жёсткая ссылка файла конфигурации или отсутствующий каталог OpenCode
-- **WHEN** выполняются `herdr integration install opencode` или обновление установки
+- **WHEN** выполняется `herdr integration install opencode` или повторный `herdr integration install opencode` поверх прежней установки
 - **THEN** команда завершается ошибкой, байты файлов ассетов и конфигурации не меняются и новые управляемые файлы не создаются
 
 #### Scenario: Формы API и CLI сохраняются
@@ -58,19 +58,32 @@
 #### Scenario: Существующий V1-контракт сохраняется
 - **GIVEN** установленные ассеты OpenCode
 - **WHEN** выполняются существующие внешние asset-тесты V1 server hooks и TUI с Bun-двойником `node:net` (`mock.module("node:net")`)
-- **THEN** прежние методы, поля и переходы V1 остаются совместимыми; живой V1 probe не требуется
+- **THEN** прежние методы, поля и переходы V1 остаются совместимыми, включая последовательности state-only отчётов V1 server hooks без предварительного session-отчёта; живой V1 probe не требуется
 
 ### Requirement: AIR-4. Server plugin локального lifecycle OpenCode
-Установленный server plugin OpenCode SHALL для `opencode run` и `opencode mini --standalone` на любом поддерживаемом событии плагина, несущем идентификатор сессии, сообщать сессию через `pane.report_agent_session` с `session_start_source=startup` не позже первого отчёта состояния этой сессии; при отсутствии плагина или сессии MUST сохраняться экранный fallback. Применение и удержание сессии и authority определяются capability `agent-session-authority`.
+В V2 entrypoint 2.2.0 server plugin SHALL для `opencode run`/`opencode mini --standalone` на поддерживаемом событии с идентификатором сессии сообщать корневую сессию через `pane.report_agent_session` с `session_start_source=startup` до обработки первого state-bearing события (не позже первого state-отчёта). V1 hooks MUST сохранять прежние state-only последовательности; без плагина или сессии MUST сохраняться экранный fallback. Применение и authority — capability `agent-session-authority`.
 
 #### Scenario: Локальный lifecycle сообщает сессию с распознанным источником
 - **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс с argv `opencode run` или `opencode mini --standalone`
-- **WHEN** публичная точка входа server plugin получает любое поддерживаемое событие плагина с идентификатором сессии
-- **THEN** fake socket получает `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `agent_session_id` сессии и `session_start_source=startup` не позже первого отчёта состояния этой сессии, без требования TUI-плагина; повтор того же session id идемпотентен, а дочерняя сессия не заменяет корневую
+- **WHEN** публичная точка входа V2 server plugin получает первое поддерживаемое событие плагина новой сессии, несущее состояние (state-bearing) и идентификатор сессии
+- **THEN** fake socket получает `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `agent_session_id` корневой сессии и `session_start_source=startup` раньше `pane.report_agent` с первым state-отчётом этой сессии, без требования TUI-плагина
+
+#### Scenario: Повтор события той же сессии идемпотентен
+- **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), процесс с argv `opencode run` или `opencode mini --standalone` и обработанное первое state-bearing событие новой сессии
+- **WHEN** публичная точка входа V2 server plugin получает повторное поддерживаемое событие с тем же идентификатором сессии
+- **THEN** fake socket содержит один `pane.report_agent_session` с идентификатором корневой сессии и `session_start_source=startup`, повторное событие не отправляет новый session-отчёт и не заменяет сессию
+
+### Requirement: AIR-4A. Дочерняя сессия в локальном lifecycle
+Для события дочерней сессии V2 server plugin SHALL сообщать идентификатор корневой сессии, а дочерняя сессия MUST NOT заменять корневую.
+
+#### Scenario: Событие дочерней сессии сообщает корневую
+- **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой и дочерней сессиями, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс с argv `opencode run` или `opencode mini --standalone`
+- **WHEN** публичная точка входа V2 server plugin получает поддерживаемое событие с идентификатором дочерней сессии
+- **THEN** fake socket получает session- и state-отчёты с `agent_session_id` корневой сессии, а не дочерним идентификатором, и корневая сессия не заменяется
 
 #### Scenario: Общие серверы и TUI не входят в локальный lifecycle
 - **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс `serve`, `web`, `attach` или TUI-worker
-- **WHEN** публичная точка входа server plugin получает поддерживаемые события сессии
+- **WHEN** публичная точка входа V2 server plugin получает поддерживаемые события сессии
 - **THEN** server plugin не отправляет session- и state-отчёты, а выбор корневой сессии остаётся у TUI-плагина
 
 #### Scenario: Отсутствие плагина или сессии сохраняет fallback
