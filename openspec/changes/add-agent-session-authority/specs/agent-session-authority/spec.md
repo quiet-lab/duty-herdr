@@ -2,13 +2,13 @@
 
 ## Purpose
 
-Определяет применение, удержание и публичные проекции session/state-отчётов интеграций полного lifecycle, а также сохранение и восстановление применённой сессии. Терминальный протокол нативного статуса и его приоритет определяет `agent-program-status`; установка, версии и ассеты OpenCode — `agent-integrations`.
+Определяет применение, удержание и публичные проекции session/state-отчётов интеграций полного lifecycle, а также сохранение и восстановление применённой сессии. Терминальный протокол нативного статуса, его приоритет и сбор доказательства процесса при активном нативном статусе определяет `agent-program-status`; установка, версии и ассеты OpenCode — `agent-integrations`.
 
 ## ADDED Requirements
 
 ### Requirement: Применение отчётов полного lifecycle независимо от порядка и нативного статуса (ASA-1)
 
-Herdr SHALL применять session/state-отчёты полного lifecycle при наличии живого процесса в любом порядке отчёта/OSC, при нативном статусе и повторном запуске; нативный статус MUST NOT отменять их, а отчёт до обнаружения SHALL удерживаться до появления процесса (включая OpenCode `select` без `seq`).
+Herdr SHALL применять session/state-отчёты полного lifecycle при наличии соответствующего живого процесса в любом порядке отчёта и OSC, включая OSC до обнаружения и активный нативный статус. Нативный статус подавляет экранный fallback, но MUST NOT подавлять идентификацию процесса и отменять отчёты; `agent_status` определяется им, а hook state сохраняется после `clear`.
 
 #### Scenario: ASA-1.1 Pi startup при активном нативном статусе
 
@@ -22,21 +22,49 @@ Herdr SHALL применять session/state-отчёты полного lifecyc
 - **WHEN** приходит `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `session_start_source=select`, идентификатором сессии и без `seq`, затем повторяется с тем же идентификатором
 - **THEN** `agent_session` с этим идентификатором виден, authority полного lifecycle активна и удерживается, повтор не меняет результат и не сбрасывает authority; пока активен нативный статус, эффективный `agent_status` определяется им, а последующий `pane.report_agent` сохраняет последний валидный hook state, который определяет состояние после `clear` по общим правилам
 
-#### Scenario: ASA-1.3 Отчёт до обнаружения и порядок state/session
+#### Scenario: ASA-1.3 State-отчёт раньше session-отчёта
 
-- **GIVEN** панель без обнаруженного процесса и контролируемый процесс Pi, OMP или OpenCode в PATH
-- **WHEN** startup-отчёт с `seq` или OpenCode `select` без `seq` приходит до обнаружения процесса, затем процесс появляется и остаётся жив; в другом порядке state-отчёт приходит раньше session-отчёта, а затем наоборот
-- **THEN** до появления процесса authority не создаётся, отчёт удерживается; после появления соответствующего живого процесса `agent_session` и authority применяются и сохраняются, а оба порядка state/session дают одинаковый итог
+- **GIVEN** панель с живым процессом Pi и без применённой сессии
+- **WHEN** сначала доставляется `pane.report_agent` от `herdr:pi`/`pi` с состоянием `working`, путём сессии и более поздним `seq`, затем `pane.report_agent_session` с `session_start_source=startup`, тем же путём сессии и более ранним `seq`
+- **THEN** после обработки событий `agent_session` применена, authority полного lifecycle активна, а эффективный `agent_status` равен `working`
 
-#### Scenario: ASA-1.4 Повторный запуск того же агента
+#### Scenario: ASA-1.4 Session-отчёт раньше state-отчёта
+
+- **GIVEN** панель с живым процессом Pi и без применённой сессии
+- **WHEN** сначала доставляется `pane.report_agent_session` от `herdr:pi`/`pi` с `session_start_source=startup`, путём сессии и более ранним `seq`, затем `pane.report_agent` с состоянием `working`, тем же путём сессии и более поздним `seq`
+- **THEN** после обработки событий `agent_session` применена, authority полного lifecycle активна, а эффективный `agent_status` равен `working`
+
+#### Scenario: ASA-1.5 Повторный запуск того же агента
 
 - **GIVEN** панель с ранее применённой сессией и authority Pi или OpenCode
 - **WHEN** прежний процесс завершается и тот же агент запускается с новой сессией, отправив отчёт до или после обнаружения нового процесса
 - **THEN** новая `agent_session` заменяет прежнюю, authority удерживается, а эффективный статус соответствует новой сессии
 
+### Requirement: Удержание отчёта до обнаружения соответствующего процесса (ASA-1A)
+
+Отчёт полного lifecycle, пришедший до обнаружения процесса (включая OpenCode `select` без `seq` и случай OSC до обнаружения), SHALL удерживаться до появления соответствующего живого процесса и применяться после его распознавания. Отчёт без соответствующего живого процесса MUST NOT приниматься и MUST NOT создавать authority.
+
+#### Scenario: ASA-1.6 Startup с seq до обнаружения процесса
+
+- **GIVEN** панель без обнаруженного процесса и контролируемый процесс Pi, который ещё не запущен
+- **WHEN** до обнаружения процесса приходит `pane.report_agent_session` с `source=herdr:pi`, `agent=pi`, `session_start_source=startup`, путём сессии и `seq`, затем процесс Pi появляется и распознаётся живым
+- **THEN** до появления процесса authority не создаётся, а отчёт удерживается; после распознавания процесса `agent_session` и authority применяются и сохраняются
+
+#### Scenario: ASA-1.7 OpenCode select без seq до обнаружения процесса
+
+- **GIVEN** панель без обнаруженного процесса и контролируемый процесс OpenCode, который ещё не запущен
+- **WHEN** до обнаружения процесса приходит `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `session_start_source=select` и идентификатором сессии без `seq`, затем процесс OpenCode появляется и распознаётся живым
+- **THEN** до появления процесса authority не создаётся, а отчёт удерживается; после распознавания процесса `agent_session` и authority применяются и сохраняются
+
+#### Scenario: ASA-1.8 OSC активен до обнаружения процесса
+
+- **GIVEN** панель без обнаруженного процесса и контролируемый процесс Pi, который ещё не запущен
+- **WHEN** панель получает OSC 7501 с `state=blocked:app=pi` до обнаружения процесса, затем до появления процесса приходит `pane.report_agent_session` с `source=herdr:pi`, `agent=pi`, `session_start_source=startup`, путём сессии и `seq`; процесс Pi появляется и распознаётся, после чего приходит `pane.report_agent` с состоянием `working` и большим `seq`
+- **THEN** до распознавания процесса authority не создаётся, а session-отчёт удерживается; после распознавания процесса `agent_session` и authority применяются и удерживаются, эффективный `agent_status` остаётся `blocked`, пока активен нативный статус, а последний валидный hook state `working` сохраняется и определяет состояние после `state=clear`
+
 ### Requirement: Публичные проекции сессии, состояния и событий (ASA-2)
 
-При активной authority полного lifecycle проекции `pane.get`, `agent.get` и `agent.list` SHALL показывать применённые `agent_session` и `agent_status`; `agent.explain --json` MUST NOT заявлять экранный fallback и SHALL называть фактический источник. Переходы SHALL наблюдаться событиями и `agent.wait`.
+При активной authority полного lifecycle проекции `pane.get`, `agent.get` и `agent.list` SHALL показывать применённые `agent_session` и `agent_status`; `agent.explain --json` MUST NOT заявлять экранный fallback и при активной authority SHALL возвращать `screen_detection_skipped=true`, `screen_detection_skip_reason="full_lifecycle_hook_authority"` и `fallback_reason=null` независимо от перекрытия нативным статусом. Переходы SHALL наблюдаться событиями и `agent.wait`.
 
 #### Scenario: ASA-2.1 Проекции, события и agent.wait
 
@@ -48,11 +76,11 @@ Herdr SHALL применять session/state-отчёты полного lifecyc
 
 - **GIVEN** панель с применённой `agent_session` полного lifecycle и активным нативным статусом программы `idle`
 - **WHEN** запрашивается `agent.explain --json`
-- **THEN** `agent_session` остаётся видимым, `screen_detection_skipped=true`, `fallback_reason=null`, а `screen_detection_skip_reason` называет фактический неэкранный источник: `full_lifecycle_hook_authority`, когда состояние определяет hook authority, либо источник нативного статуса, когда он перекрывает состояние; экранный fallback не заявляется
+- **THEN** `agent_session` остаётся видимым, `screen_detection_skipped=true`, `screen_detection_skip_reason="full_lifecycle_hook_authority"`, `fallback_reason=null`, эффективный `agent_status` определяется нативным статусом, а экранный fallback не заявляется
 
-### Requirement: Устаревшие и чужие отчёты не заменяют состояние, а `ok` означает асинхронное принятие (ASA-3)
+### Requirement: Устаревшие и чужие отчёты не заменяют состояние, а `ok` не гарантирует применение (ASA-3)
 
-Устаревший `seq`, заменённая сессия, чужой владелец, отчёт без живого процесса или после окончательного выхода MUST NOT создавать, восстанавливать или заменять `agent_session`, `agent_status` и `state_change_seq`. Ответ `ok` SHALL означать асинхронное принятие; ошибки валидации `resume_argv` синхронны.
+Устаревший `seq`, заменённая сессия, чужой владелец, отчёт без живого процесса или после окончательного выхода MUST NOT создавать, восстанавливать или заменять `agent_session`, `agent_status` и `state_change_seq`. Ответ `ok` SHALL означать только приём запроса и MUST NOT гарантировать, что отчёт применён, а не удержан или отклонён машиной состояний; ошибки валидации `resume_argv` синхронны.
 
 #### Scenario: ASA-3.1 Устаревший seq и старая сессия
 
@@ -66,7 +94,7 @@ Herdr SHALL применять session/state-отчёты полного lifecyc
 - **WHEN** `pane.report_agent_session` или `pane.report_agent` от другого `source`/`agent` без подтверждённого живым процессом перехода владения получает `ok`
 - **THEN** `agent_session`, метка агента и authority остаются прежними, а следующий валидный отчёт текущего владельца применяется
 
-#### Scenario: ASA-3.3 Применение после события, а не в ответе ok
+#### Scenario: ASA-3.3 Ответ ok не гарантирует применение
 
 - **GIVEN** подписка на события панели оформлена до отправки отчёта
 - **WHEN** `pane.report_agent` или `pane.report_agent_session` возвращает `ok`
@@ -80,19 +108,19 @@ Herdr SHALL применять session/state-отчёты полного lifecyc
 
 ### Requirement: Session-only источники и Claude не получают authority полного lifecycle (ASA-4)
 
-Session-only интеграции и reserved native state источники, включая `herdr:claude`, SHALL получать отчётом `pane.report_agent_session` только `agent_session` и MUST NOT получать authority полного lifecycle или менять состояние через `pane.report_agent`.
+Session-only интеграции и reserved native state источники, включая `herdr:claude`, SHALL получать отчётом `pane.report_agent_session` только `agent_session` и MUST NOT получать authority полного lifecycle или менять состояние через `pane.report_agent`. Отсутствие поля `screen_detection_skipped` в JSON-ответах эквивалентно `false`.
 
 #### Scenario: ASA-4.1 Session-only интеграция
 
 - **GIVEN** панель с экранным или нативным состоянием
 - **WHEN** отправлены `pane.report_agent_session` от `source=herdr:hermes`, `agent=hermes` с идентификатором сессии и `pane.report_agent` от того же источника с состоянием `working`
-- **THEN** `agent_session` отображается, `screen_detection_skipped=false`, `agent.explain --json` не заявляет authority полного lifecycle, а состояние панели не меняется от state-отчёта
+- **THEN** `agent_session` отображается, `screen_detection_skipped` отсутствует или равен `false`, `agent.explain --json` не заявляет authority полного lifecycle, а состояние панели не меняется от state-отчёта
 
 #### Scenario: ASA-4.2 Claude как reserved native state источник
 
 - **GIVEN** панель с экранным состоянием
 - **WHEN** отправлены `pane.report_agent_session` от `source=herdr:claude`, `agent=claude` с идентификатором сессии и `pane.report_agent` от того же источника с состоянием `working`
-- **THEN** `agent_session` отображается, `screen_detection_skipped=false`, `agent.explain --json` не заявляет `full_lifecycle_hook_authority`, а эффективное состояние остаётся экранным
+- **THEN** `agent_session` отображается, `screen_detection_skipped` отсутствует или равен `false`, `agent.explain --json` не заявляет `full_lifecycle_hook_authority`, а эффективное состояние остаётся экранным
 
 ### Requirement: Сохранение и восстановление применённой сессии (ASA-5)
 
@@ -110,8 +138,18 @@ Session-only интеграции и reserved native state источники, �
 - **WHEN** выполняется restore named session
 - **THEN** агент не запускается, файл-отметка argv не создаётся, а панель остаётся в оболочке
 
-#### Scenario: ASA-5.3 Ошибки resume_argv
+### Requirement: Синхронный отказ невалидного resume_argv и команды resume (ASA-5A)
 
-- **GIVEN** отчёт с невалидным `resume_argv` либо `resume_argv` от пользовательского источника, не удерживающего панель
-- **WHEN** вызывается `pane.report_agent` или `pane.report_agent_session`
-- **THEN** возвращается соответственно `invalid_resume_argv` или `resume_not_accepted`, а отчёт и команда resume не применяются
+Невалидный `resume_argv` SHALL отклоняться с `invalid_resume_argv` синхронно и без постановки отчёта. `resume_argv` от source, не удерживающего панель, SHALL отклоняться с `resume_not_accepted` без принятия команды resume, при сохранении остальных правил обработки отчёта по его владельцу.
+
+#### Scenario: ASA-5.3 Невалидный resume_argv
+
+- **GIVEN** панель с применённой `agent_session` и authority
+- **WHEN** `pane.report_agent` или `pane.report_agent_session` получает невалидный `resume_argv`
+- **THEN** ответ синхронно содержит ошибку `invalid_resume_argv`, отчёт не ставится, а `agent_session`, authority и состояние панели не меняются
+
+#### Scenario: ASA-5.4 resume_argv от source, не удерживающего панель
+
+- **GIVEN** панель удерживается другим source/authority
+- **WHEN** вызывается `pane.report_agent` или `pane.report_agent_session` с валидным `resume_argv` от source, который панель не удерживает
+- **THEN** ответ содержит ошибку `resume_not_accepted`, команда resume не принимается, а остальные правила владельца сохраняются: `agent_session` и authority прежнего владельца не заменяются
