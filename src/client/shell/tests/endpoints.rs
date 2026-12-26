@@ -1103,8 +1103,9 @@ fn saved_machine_preserves_endpoint_scoped_worktree_collapses() {
     assert_eq!(key, "repo");
     let buffer = frame.to_ratatui_buffer().expect("frame should reconstruct");
     assert_eq!(buffer[(local_toggle.x, local_toggle.y)].symbol(), "▸");
+    // Collapsed root keeps its own idle status instead of its blocked linked child.
     assert!((local_parent.rect.x..local_parent.rect.right())
-        .any(|x| buffer[(x, local_parent.rect.y)].fg == state.config.palette.red));
+        .any(|x| buffer[(x, local_parent.rect.y)].fg == state.config.palette.green));
 
     assert!(state.activate_endpoint_projection(&remote_id));
     let mut remote_surface = surface();

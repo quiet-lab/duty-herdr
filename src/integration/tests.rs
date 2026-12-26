@@ -3748,6 +3748,16 @@ fn bundled_integration_asset_versions_match_expected_versions() {
             OPENCODE_PLUGIN_ASSET,
             OPENCODE_INTEGRATION_VERSION,
         ),
+        (
+            "opencode-tui",
+            OPENCODE_TUI_PLUGIN_ASSET,
+            OPENCODE_INTEGRATION_VERSION,
+        ),
+        (
+            "opencode-v2-tui",
+            OPENCODE_V2_TUI_PLUGIN_ASSET,
+            OPENCODE_INTEGRATION_VERSION,
+        ),
         ("kilo", KILO_PLUGIN_ASSET, KILO_INTEGRATION_VERSION),
         (
             "hermes",

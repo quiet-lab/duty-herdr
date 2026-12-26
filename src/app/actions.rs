@@ -1522,17 +1522,17 @@ impl AppState {
                 observed_at,
             } => self
                 .update_terminal_state(pane_id, |terminal| {
-                    (!terminal.program_status_active()).then(|| {
-                        terminal.set_detected_state_with_screen_signals_at(
-                            agent,
-                            state,
-                            visible_blocker,
-                            false,
-                            visible_working,
-                            process_exited,
-                            observed_at,
-                        )
-                    })
+                    // An active native status owns presentation; process
+                    // evidence from this event is still recorded.
+                    Some(terminal.set_detected_state_with_screen_signals_at(
+                        agent,
+                        state,
+                        visible_blocker,
+                        false,
+                        visible_working,
+                        process_exited,
+                        observed_at,
+                    ))
                 })
                 .into_iter()
                 .collect(),

@@ -165,6 +165,15 @@ pub(super) fn spawn_named_server(
     runtime_dir: &Path,
     session: &str,
 ) -> SpawnedServerProcess {
+    spawn_named_server_with_env(config_home, runtime_dir, session, &[])
+}
+
+pub(super) fn spawn_named_server_with_env(
+    config_home: &Path,
+    runtime_dir: &Path,
+    session: &str,
+    envs: &[(&str, &Path)],
+) -> SpawnedServerProcess {
     fs::create_dir_all(config_home.join(app_dir_name())).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
     register_runtime_dir(runtime_dir);
@@ -183,7 +192,11 @@ pub(super) fn spawn_named_server(
         .env_remove("HERDR_CLIENT_SOCKET_PATH")
         .env_remove("HERDR_ENV")
         .env_remove("HERDR_STARTUP_CWD")
-        .env_remove("HERDR_SESSION")
+        .env_remove("HERDR_SESSION");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

@@ -447,9 +447,11 @@ impl TerminalState {
         let previous_session = self.current_session_identity_for_persistence();
         if let Some(status) = status {
             if !self.program_status_active() {
+                // The native status takes over presentation, but the process
+                // evidence stays: identification continues while it is active
+                // and full-lifecycle reports must still see a live process.
                 self.program_status_fallback_agent_label =
                     self.fallback_agent_label().map(str::to_owned);
-                self.reset_process_detection();
             }
             self.program_status = Some(status);
             self.program_status_observed_at = Some(observed_at);
@@ -526,8 +528,13 @@ impl TerminalState {
         process_exited: bool,
         now: Instant,
     ) -> TerminalStateMutation {
+        // An active native status owns presentation, but process evidence is
+        // still recorded: identification continues and full-lifecycle reports
+        // are routed by the live process. An observation older than the active
+        // native status must not clear it, release the pane, or change the hook
+        // authority or session.
         if self.program_status_active()
-            && (!process_exited || self.program_status_observed_at.is_some_and(|at| at > now))
+            && self.program_status_observed_at.is_some_and(|at| at > now)
         {
             return TerminalStateMutation::default();
         }
@@ -1169,9 +1176,18 @@ impl TerminalState {
                 .suppressed_full_lifecycle_hook_reports
                 .contains_key(source)
         {
+            // A fresh session may restart its own counter, so its first report
+            // re-anchors the sequence. Once a live authority already carries
+            // this session, later reports follow the plain `seq` rules again.
+            let already_anchored_to_session =
+                self.hook_authority.as_ref().is_some_and(|authority| {
+                    authority.source == source
+                        && authority.agent_label == agent_label
+                        && authority.session_ref == *session_ref
+                });
             return FullLifecycleHookReportRoute::Accept {
-                reanchor_sequence: self
-                    .full_lifecycle_hook_report_has_fresh_session_after_stale_session(
+                reanchor_sequence: !already_anchored_to_session
+                    && self.full_lifecycle_hook_report_has_fresh_session_after_stale_session(
                         source,
                         agent_label,
                         session_ref,
@@ -1568,7 +1584,7 @@ impl TerminalState {
                 Some("startup" | "clear" | "resume" | "compact")
             ) | ("herdr:mastracode", "mastracode", Some("startup"))
                 | ("herdr:hermes", "hermes", Some("startup" | "new" | "resume"))
-                | ("herdr:opencode", "opencode", Some("select"))
+                | ("herdr:opencode", "opencode", Some("select" | "startup"))
                 | ("herdr:pi", "pi", Some("new" | "resume" | "fork"))
                 | ("herdr:grok", "grok", Some("new"))
                 | (
@@ -1636,6 +1652,15 @@ impl TerminalState {
         session_start_source: Option<String>,
     ) -> Option<TerminalStateMutation> {
         let session_ref = session_ref?;
+        // A session that was already replaced must not come back through a
+        // later session report, exactly like a state report for it.
+        if self.full_lifecycle_hook_report_matches_stale_session(
+            &source,
+            &agent_label,
+            &Some(session_ref.clone()),
+        ) {
+            return None;
+        }
         let known_agent = crate::detect::parse_agent_label(&agent_label);
         let process_present = known_agent.is_some()
             && self.detected_agent == known_agent
@@ -2748,12 +2773,92 @@ mod tests {
         let clear = imported
             .set_program_status_at(None, Instant::now())
             .unwrap();
-        assert!(clear.agent_released);
-        assert_eq!(imported.effective_agent_label(), None);
-        assert_eq!(imported.state, AgentState::Unknown);
+        // Снятие нативного статуса не стирает доказательство процесса: панель
+        // возвращается к обнаруженному живому процессу по общим правилам fallback.
+        assert!(!clear.agent_released);
+        assert_eq!(imported.effective_agent_label(), Some("codex"));
+        assert_eq!(imported.state, AgentState::Working);
 
         imported.set_detected_state(Some(Agent::Codex), AgentState::Working);
         assert_eq!(imported.effective_known_agent(), Some(Agent::Codex));
+    }
+
+    #[test]
+    fn program_status_is_not_released_by_a_stale_process_exit_observation() {
+        // The only entry point that accepts a detector observation timestamp is
+        // this internal method: the public detection and process APIs stamp
+        // observations with Instant::now(), so the report-versus-observation
+        // race (older detector observation arriving after a newer OSC 7501
+        // status) cannot be driven through them.
+        let base = Instant::now();
+        let stale_observation = base;
+        let native_status_at = base + Duration::from_secs(1);
+        let later_observation = base + Duration::from_secs(2);
+        let mut terminal = test_terminal();
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        let session_path = test_session_path("native-status-stale-observation-pi.jsonl");
+        let session_ref = crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap();
+        terminal.set_hook_authority_at(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Working,
+            None,
+            Some(session_ref.clone()),
+            Some(1),
+            native_status_at,
+        );
+        terminal.set_program_status_at(
+            Some(ProgramStatus {
+                state: AgentState::Blocked,
+                agent: Some(Agent::Pi),
+            }),
+            native_status_at,
+        );
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:pi".into(),
+            agent: "pi".into(),
+            session_ref,
+        });
+        let authority_before = terminal.hook_authority.clone();
+        let persisted_before = terminal.persisted_agent_session.clone();
+        let detected_before = terminal.detected_agent;
+        let state_before = terminal.state;
+        let label_before = terminal.effective_agent_label().map(str::to_string);
+
+        let stale = terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Pi),
+            AgentState::Idle,
+            false,
+            false,
+            false,
+            true,
+            stale_observation,
+        );
+
+        assert_eq!(stale, TerminalStateMutation::default());
+        assert!(terminal.program_status_active());
+        assert_eq!(terminal.state, state_before);
+        assert_eq!(terminal.effective_agent_label(), label_before.as_deref());
+        assert_eq!(terminal.detected_agent, detected_before);
+        assert_eq!(terminal.hook_authority, authority_before);
+        assert_eq!(terminal.persisted_agent_session, persisted_before);
+
+        let exit = terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Pi),
+            AgentState::Idle,
+            false,
+            false,
+            false,
+            true,
+            later_observation,
+        );
+
+        assert!(exit.agent_released);
+        assert!(!terminal.program_status_active());
+        assert_eq!(terminal.detected_agent, None);
+        assert!(terminal.hook_authority.is_none());
+        assert!(terminal.persisted_agent_session.is_none());
+        assert_eq!(terminal.state, AgentState::Idle);
     }
 
     #[test]

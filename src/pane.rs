@@ -1135,9 +1135,7 @@ fn spawn_basic_detection_task(
                 pane_id,
             )
             .await;
-            if authority == DetectionAuthority::Program as u8 {
-                continue;
-            }
+            let program_authority_active = authority == DetectionAuthority::Program as u8;
             let lifecycle_authority_active = authority == DetectionAuthority::Hook as u8;
             let foreground_pgid = (pid > 0)
                 .then(|| crate::detect::foreground_process_group_id(pid))
@@ -1250,6 +1248,13 @@ fn spawn_basic_detection_task(
             let process_exited = pending_foreground_shell_clear
                 && agent.is_some()
                 && !foreground_shell_exit_reported;
+
+            // The native status owns presentation, so screen detection is
+            // skipped; process identification above keeps running under it.
+            if program_authority_active {
+                pending_idle.clear();
+                continue;
+            }
 
             // The visible screen belongs to another job while the agent waits
             // in the background, so it says nothing about the agent's state.
@@ -3213,9 +3218,7 @@ impl PaneRuntime {
                             render_notify.notify_one();
                         }
                     }
-                    if authority == DetectionAuthority::Program as u8 {
-                        continue;
-                    }
+                    let program_authority_active = authority == DetectionAuthority::Program as u8;
                     let lifecycle_authority_active = authority == DetectionAuthority::Hook as u8;
                     let process_probe_input = ProcessProbeInput {
                         current_agent: agent,
@@ -3391,6 +3394,13 @@ impl PaneRuntime {
                     let process_exited = pending_foreground_shell_clear
                         && agent.is_some()
                         && !foreground_shell_exit_reported;
+
+                    // The native status owns presentation, so screen detection
+                    // is skipped; process identification above keeps running.
+                    if program_authority_active {
+                        pending_idle.clear();
+                        continue;
+                    }
 
                     // The visible screen belongs to another job while the agent
                     // waits in the background, so it says nothing about its state.

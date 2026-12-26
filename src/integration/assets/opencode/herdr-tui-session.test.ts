@@ -227,6 +227,14 @@ test("stops route polling when the TUI plugin is disposed", async () => {
   expect(requests).toHaveLength(0);
 });
 
+function requestMethod(request: unknown): unknown {
+  return isRecord(request) ? request.method : undefined;
+}
+
+function requestSeq(request: unknown): unknown {
+  return requestParam(request, "seq");
+}
+
 function requestParam(request: unknown, name: string): unknown {
   if (!isRecord(request) || !isRecord(request.params)) {
     return undefined;
@@ -569,11 +577,16 @@ test("V2 completes and interrupts without legacy idle events", async () => {
     const dispose = await plugin.setup(tui.api);
     activeDisposers.push(dispose);
     await flushReports();
+    const selection = requests.find((request) => requestMethod(request) === "pane.report_agent_session");
+    expect(selection && requestParam(selection, "session_start_source")).toBe("select");
+    expect(selection && requestParam(selection, "agent_session_id")).toBe("a");
     requests.length = 0;
     tui.emit("session.execution.started", { sessionID: "a" });
     tui.emit(`session.execution.${terminal}`, { sessionID: "a" });
     await flushReports();
     expect(states()).toEqual(["working", terminal === "failed" ? "blocked" : "idle"]);
+    const sequences = requests.map(requestSeq);
+    expect(sequences[1]).toBeGreaterThan(sequences[0] as number);
     dispose();
   }
 });

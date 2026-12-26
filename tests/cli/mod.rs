@@ -5,6 +5,7 @@ mod agents;
 mod contracts;
 mod harness;
 mod hooks;
+mod integrations;
 mod panes;
 mod plugins;
 mod protocol;
