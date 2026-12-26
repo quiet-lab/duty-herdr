@@ -43,12 +43,22 @@
 - **THEN** CLI принимает прежние 17 встроенных целей и экспериментальную `letta`, JSON-ответы сохраняют обязательные поля и три значения `state`, а замороженные формы generation 1 и схема API не изменяются
 
 ### Requirement: AIR-3. V2 TUI OpenCode 2.2.0 сообщает корневую сессию и lifecycle
-Установленные актуальные ассеты OpenCode SHALL загружаться OpenCode 2.2.0 без ручной правки конфигурации; V2 TUI SHALL сообщать выбранную корневую сессию через `pane.report_agent_session` с `session_start_source=select` и состояния `working`/`blocked`/`idle` через `pane.report_agent` с возрастающим `seq`. Повторный отчёт того же выбора MUST быть идемпотентным, выбор дочерней сессии MUST NOT заменять корневую, а существующий V1-контракт плагинов MUST сохраняться.
+Установленные актуальные ассеты OpenCode SHALL загружаться OpenCode 2.2.0 без ручной правки конфигурации; V2 TUI SHALL сообщать выбранную корневую сессию через `pane.report_agent_session` с `session_start_source=select` и состояния `working`/`blocked`/`idle` через `pane.report_agent` с возрастающим `seq`. Повтор выбора и retry MUST быть идемпотентны, выбор дочерней сессии MUST NOT заменять корневую, а существующий V1-контракт плагинов MUST сохраняться.
 
 #### Scenario: V2 TUI сообщает выбранную корневую сессию и lifecycle
-- **GIVEN** установленные актуальные ассеты OpenCode, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой и дочерней сессиями и fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`)
+- **GIVEN** установленные актуальные ассеты OpenCode, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой сессией и fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`)
 - **WHEN** публичная точка входа V2 TUI-плагина выбирает корневую сессию и получает управляемые события состояний `idle`, `working` и `blocked`
-- **THEN** fake socket получает `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `agent_session_id` корневой сессии и `session_start_source=select`, а также `pane.report_agent` с этими состояниями и возрастающим `seq`; повтор выбора и retry сохраняют ту же корневую сессию, а дочерняя сессия не отправляет заменяющую корневую идентичность
+- **THEN** fake socket получает `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `agent_session_id` корневой сессии и `session_start_source=select`, а также `pane.report_agent` с этими состояниями и возрастающим `seq`
+
+#### Scenario: Повтор выбора и retry идемпотентны
+- **GIVEN** установленные актуальные ассеты OpenCode, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой сессией и fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и V2 TUI-плагин уже сообщил выбранную корневую сессию
+- **WHEN** публичная точка входа V2 TUI-плагина повторяет выбор той же корневой сессии и retry отчёта выбора
+- **THEN** fake socket получает отчёты только с `agent_session_id` той же корневой сессии и `session_start_source=select`, а корневая сессия остаётся выбранной и не заменяется
+
+#### Scenario: Выбор дочерней сессии не заменяет корневую
+- **GIVEN** установленные актуальные ассеты OpenCode, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой и дочерней сессиями и fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и V2 TUI-плагин выбрал корневую сессию
+- **WHEN** публичная точка входа V2 TUI-плагина получает выбор дочерней сессии
+- **THEN** session-отчёт дочерней сессии не заменяет корневую: fake socket получает отчёты с `agent_session_id` корневой сессии, а не с дочерним идентификатором
 
 #### Scenario: Отсутствие плагина или сессии сохраняет fallback
 - **GIVEN** управляемый двойник публичного API и событий OpenCode 2.2.0 без установленного плагина или без выбранной сессии и fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`)
@@ -61,7 +71,7 @@
 - **THEN** прежние методы, поля и переходы V1 остаются совместимыми, включая последовательности state-only отчётов V1 server hooks без предварительного session-отчёта; живой V1 probe не требуется
 
 ### Requirement: AIR-4. Server plugin локального lifecycle OpenCode
-В V2 entrypoint 2.2.0 server plugin SHALL для `opencode run`/`opencode mini --standalone` на поддерживаемом событии с идентификатором сессии сообщать корневую сессию через `pane.report_agent_session` с `session_start_source=startup` до обработки первого state-bearing события (не позже первого state-отчёта). V1 hooks MUST сохранять прежние state-only последовательности; без плагина или сессии MUST сохраняться экранный fallback. Применение и authority — capability `agent-session-authority`.
+В V2 entrypoint 2.2.0 server plugin SHALL для `opencode run`/`opencode mini --standalone` на событии с идентификатором сессии сообщать корневую сессию через `pane.report_agent_session` с `session_start_source=startup` до обработки первого state-bearing события (не позже первого state-отчёта). Legacy V1-формы `--mini` сохраняются для V1 compatibility без V2-гарантий. V1 hooks сохраняют state-only отчёты; без плагина или сессии остаётся fallback. Применение/authority — `agent-session-authority`.
 
 #### Scenario: Локальный lifecycle сообщает сессию с распознанным источником
 - **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс с argv `opencode run` или `opencode mini --standalone`
@@ -74,12 +84,12 @@
 - **THEN** fake socket содержит один `pane.report_agent_session` с идентификатором корневой сессии и `session_start_source=startup`, повторное событие не отправляет новый session-отчёт и не заменяет сессию
 
 ### Requirement: AIR-4A. Дочерняя сессия в локальном lifecycle
-Для события дочерней сессии V2 server plugin SHALL сообщать идентификатор корневой сессии, а дочерняя сессия MUST NOT заменять корневую.
+Для события дочерней сессии V2 server plugin SHALL сообщать идентификатор корневой сессии; дедупликация session-отчёта MUST идти по входящему идентификатору сессии, при этом отчёт MUST содержать идентификатор корневой сессии; повтор события той же дочерней сессии MUST NOT создавать новый session-отчёт, а дочерняя сессия MUST NOT заменять корневую. State-отчёт SHALL отправляться только для события с состоянием.
 
 #### Scenario: Событие дочерней сессии сообщает корневую
-- **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой и дочерней сессиями, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс с argv `opencode run` или `opencode mini --standalone`
-- **WHEN** публичная точка входа V2 server plugin получает поддерживаемое событие с идентификатором дочерней сессии
-- **THEN** fake socket получает session- и state-отчёты с `agent_session_id` корневой сессии, а не дочерним идентификатором, и корневая сессия не заменяется
+- **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой и дочерней сессиями, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), процесс с argv `opencode run` или `opencode mini --standalone`, корневая сессия уже сообщена отчётом `pane.report_agent_session` с `session_start_source=startup` и обработано её первое state-bearing событие
+- **WHEN** публичная точка входа V2 server plugin получает state-bearing событие дочерней сессии с новым входящим идентификатором, затем повтор того же события дочерней сессии
+- **THEN** session- и state-отчёты дочернего события содержат `agent_session_id` корневой сессии, а не дочерний идентификатор, первое событие дочерней сессии добавляет session-отчёт с идентификатором корневой сессии, повтор события той же дочерней сессии новый session-отчёт не создаёт, а корневая сессия не заменяется
 
 #### Scenario: Общие серверы и TUI не входят в локальный lifecycle
 - **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс `serve`, `web`, `attach` или TUI-worker
