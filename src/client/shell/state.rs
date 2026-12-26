@@ -1004,7 +1004,7 @@ pub(super) struct WorkspaceEntry {
     /// Absolute depth: 0 for a top-level node, 1 for its direct children.
     pub(super) depth: usize,
     pub(super) last_child: bool,
-    /// Status aggregated over the node and its whole subtree.
+    /// Own agent status of the workspace from its panes and tabs.
     pub(super) status: crate::api::schema::AgentStatus,
 }
 

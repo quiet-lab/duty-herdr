@@ -447,9 +447,11 @@ impl TerminalState {
         let previous_session = self.current_session_identity_for_persistence();
         if let Some(status) = status {
             if !self.program_status_active() {
+                // The native status takes over presentation, but the process
+                // evidence stays: identification continues while it is active
+                // and full-lifecycle reports must still see a live process.
                 self.program_status_fallback_agent_label =
                     self.fallback_agent_label().map(str::to_owned);
-                self.reset_process_detection();
             }
             self.program_status = Some(status);
             self.program_status_observed_at = Some(observed_at);
@@ -526,18 +528,21 @@ impl TerminalState {
         process_exited: bool,
         now: Instant,
     ) -> TerminalStateMutation {
-        if self.program_status_active()
-            && (!process_exited || self.program_status_observed_at.is_some_and(|at| at > now))
-        {
-            return TerminalStateMutation::default();
-        }
+        // An active native status owns presentation, but process evidence is
+        // still recorded: identification continues and full-lifecycle reports
+        // are routed by the live process. Only a program status observed after
+        // this observation may not be cleared by it.
+        let program_status_newer_than_observation =
+            self.program_status_observed_at.is_some_and(|at| at > now);
         let previous_agent_label = self.effective_agent_label().map(str::to_string);
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
         let previous_detected_agent = self.detected_agent;
         let previous_session = self.current_session_identity_for_persistence();
-        let program_exited = process_exited && self.program_status_active();
+        let program_exited = process_exited
+            && self.program_status_active()
+            && !program_status_newer_than_observation;
         if program_exited {
             self.reset_program_status_at(now);
         }
@@ -1169,9 +1174,18 @@ impl TerminalState {
                 .suppressed_full_lifecycle_hook_reports
                 .contains_key(source)
         {
+            // A fresh session may restart its own counter, so its first report
+            // re-anchors the sequence. Once a live authority already carries
+            // this session, later reports follow the plain `seq` rules again.
+            let already_anchored_to_session =
+                self.hook_authority.as_ref().is_some_and(|authority| {
+                    authority.source == source
+                        && authority.agent_label == agent_label
+                        && authority.session_ref == *session_ref
+                });
             return FullLifecycleHookReportRoute::Accept {
-                reanchor_sequence: self
-                    .full_lifecycle_hook_report_has_fresh_session_after_stale_session(
+                reanchor_sequence: !already_anchored_to_session
+                    && self.full_lifecycle_hook_report_has_fresh_session_after_stale_session(
                         source,
                         agent_label,
                         session_ref,
@@ -1568,7 +1582,7 @@ impl TerminalState {
                 Some("startup" | "clear" | "resume" | "compact")
             ) | ("herdr:mastracode", "mastracode", Some("startup"))
                 | ("herdr:hermes", "hermes", Some("startup" | "new" | "resume"))
-                | ("herdr:opencode", "opencode", Some("select"))
+                | ("herdr:opencode", "opencode", Some("select" | "startup"))
                 | ("herdr:pi", "pi", Some("new" | "resume" | "fork"))
                 | ("herdr:grok", "grok", Some("new"))
                 | (
@@ -1636,6 +1650,15 @@ impl TerminalState {
         session_start_source: Option<String>,
     ) -> Option<TerminalStateMutation> {
         let session_ref = session_ref?;
+        // A session that was already replaced must not come back through a
+        // later session report, exactly like a state report for it.
+        if self.full_lifecycle_hook_report_matches_stale_session(
+            &source,
+            &agent_label,
+            &Some(session_ref.clone()),
+        ) {
+            return None;
+        }
         let known_agent = crate::detect::parse_agent_label(&agent_label);
         let process_present = known_agent.is_some()
             && self.detected_agent == known_agent
@@ -2748,9 +2771,11 @@ mod tests {
         let clear = imported
             .set_program_status_at(None, Instant::now())
             .unwrap();
-        assert!(clear.agent_released);
-        assert_eq!(imported.effective_agent_label(), None);
-        assert_eq!(imported.state, AgentState::Unknown);
+        // Снятие нативного статуса не стирает доказательство процесса: панель
+        // возвращается к обнаруженному живому процессу по общим правилам fallback.
+        assert!(!clear.agent_released);
+        assert_eq!(imported.effective_agent_label(), Some("codex"));
+        assert_eq!(imported.state, AgentState::Working);
 
         imported.set_detected_state(Some(Agent::Codex), AgentState::Working);
         assert_eq!(imported.effective_known_agent(), Some(Agent::Codex));

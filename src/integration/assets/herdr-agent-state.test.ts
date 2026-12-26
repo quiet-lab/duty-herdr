@@ -1,8 +1,11 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import net, { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Effect, Stream } from "./opencode/effect-test-double.ts";
+
+mock.module("effect", () => ({ Effect, Stream }));
 
 const originalPlatform = process.platform;
 const originalArgv = process.argv;

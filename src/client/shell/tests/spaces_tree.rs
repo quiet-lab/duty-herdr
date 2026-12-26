@@ -204,8 +204,8 @@ fn multiple_collapsed_ancestors_show_focus_exactly_once() {
 }
 
 #[test]
-fn aggregated_status_uses_the_priority_order() {
-    // working parent, done child, blocked grandchild -> blocked.
+fn own_status_is_shown_without_descendant_aggregation() {
+    // working parent, done child, blocked grandchild -> each own row stays its own.
     let projected = tree(
         vec![
             ws("a", None, AgentStatus::Working, false, None, None),
@@ -215,13 +215,13 @@ fn aggregated_status_uses_the_priority_order() {
         None,
     );
     let display = entries(&projected, &[]);
-    assert_eq!(display[0].3, AgentStatus::Blocked);
-    assert_eq!(display[1].3, AgentStatus::Blocked);
+    assert_eq!(display[0].3, AgentStatus::Working);
+    assert_eq!(display[1].3, AgentStatus::Done);
     assert_eq!(display[2].3, AgentStatus::Blocked);
 }
 
 #[test]
-fn collapsed_subtree_still_aggregates_and_unknown_idle_working_pick_working() {
+fn collapsed_subtree_keeps_own_status_and_descendants_do_not_override() {
     let projected = tree(
         vec![
             ws("a", None, AgentStatus::Working, false, None, None),
@@ -230,11 +230,12 @@ fn collapsed_subtree_still_aggregates_and_unknown_idle_working_pick_working() {
         ],
         None,
     );
-    // Collapsing a does not downgrade the deep `done` aggregate.
+    // Collapsing a keeps its own status; the deep `done` descendants stay hidden.
     let collapsed = entries(&projected, &["workspace-parent:a"]);
-    assert_eq!(collapsed[0].3, AgentStatus::Done);
+    assert_eq!(collapsed.len(), 1);
+    assert_eq!(collapsed[0].3, AgentStatus::Working);
 
-    // unknown / idle / working subtree aggregates to working regardless of order.
+    // unknown / idle / working stay per-row regardless of order.
     let projected = tree(
         vec![
             ws("a", None, AgentStatus::Unknown, false, None, None),
@@ -244,11 +245,13 @@ fn collapsed_subtree_still_aggregates_and_unknown_idle_working_pick_working() {
         None,
     );
     let display = entries(&projected, &[]);
-    assert_eq!(display[0].3, AgentStatus::Working);
+    assert_eq!(display[0].3, AgentStatus::Unknown);
+    assert_eq!(display[1].3, AgentStatus::Idle);
+    assert_eq!(display[2].3, AgentStatus::Working);
 }
 
 #[test]
-fn worktree_group_root_aggregates_linked_worktree() {
+fn worktree_group_rows_keep_own_status_and_order() {
     let projected = tree(
         vec![
             ws(
@@ -280,13 +283,15 @@ fn worktree_group_root_aggregates_linked_worktree() {
         None,
     );
     let display = entries(&projected, &[]);
-    // repo, then linked, then child at depth 1.
-    assert_eq!(display[0].3, AgentStatus::Blocked);
+    // repo, then linked, then child at depth 1; each shows its own status.
     assert_eq!(display[0].0, "repo");
+    assert_eq!(display[0].3, AgentStatus::Working);
     assert_eq!(display[1].0, "linked");
     assert_eq!(display[1].1, 1);
+    assert_eq!(display[1].3, AgentStatus::Blocked);
     assert_eq!(display[2].0, "child");
     assert_eq!(display[2].1, 1);
+    assert_eq!(display[2].3, AgentStatus::Idle);
 }
 
 #[test]
@@ -643,4 +648,347 @@ fn root_drag_preserves_snapshot_order_when_child_precedes_parent() {
                         && params.before_workspace_id.is_none()
             )
     ));
+}
+
+fn symbol_config() -> Config {
+    let mut config = Config::default();
+    config.ui.status_indicators = crate::config::StatusIndicatorStyle::Symbols;
+    config
+}
+
+fn framed(snapshot: ClientShellSnapshot) -> (ClientShellState, Vec<String>) {
+    framed_with_collapsed(snapshot, &[])
+}
+
+fn framed_with_collapsed(
+    snapshot: ClientShellSnapshot,
+    collapsed: &[&str],
+) -> (ClientShellState, Vec<String>) {
+    // Round-trip through the public snapshot JSON so the check only relies on
+    // the wire snapshot fields and the composed frame.
+    let wire = serde_json::to_string(&snapshot).expect("snapshot JSON");
+    let snapshot: ClientShellSnapshot = serde_json::from_str(&wire).expect("snapshot decode");
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&symbol_config()));
+    state.set_snapshot(Box::new(snapshot));
+    state.set_pane_surface(surface());
+    let endpoint = state.active_endpoint_id.clone();
+    for key in collapsed {
+        state.toggle_collapsed_group(&endpoint, (*key).to_owned());
+    }
+    let frame = state.compose(106, 24).expect("composed frame");
+    let rows = frame_rows(&frame);
+    (state, rows)
+}
+
+fn row_status(state: &ClientShellState, rows: &[String], id: &str) -> AgentStatus {
+    let prefix = row_prefix(state, rows, id);
+    let icon = prefix
+        .chars()
+        .find(|symbol| matches!(symbol, '×' | '◐' | '✓' | '○' | '·'))
+        .unwrap_or_else(|| panic!("no status icon for {id} in {prefix:?}"));
+    match icon {
+        '×' => AgentStatus::Blocked,
+        '◐' => AgentStatus::Working,
+        '✓' => AgentStatus::Done,
+        '○' => AgentStatus::Idle,
+        '·' => AgentStatus::Unknown,
+        _ => unreachable!(),
+    }
+}
+
+fn visible_workspace_ids(state: &ClientShellState) -> Vec<String> {
+    state
+        .hits
+        .workspaces
+        .iter()
+        .map(|hit| hit.workspace_id.clone())
+        .collect()
+}
+
+fn worktree(key: &str, linked: bool) -> ClientShellWorktree {
+    ClientShellWorktree {
+        key: key.into(),
+        label: key.into(),
+        is_linked_worktree: linked,
+    }
+}
+
+fn tab_for(workspace: &str, tab_id: &str, number: usize, status: AgentStatus) -> ClientShellTab {
+    ClientShellTab {
+        tab_id: tab_id.into(),
+        workspace_id: workspace.into(),
+        number,
+        label: number.to_string(),
+        custom_label: false,
+        zoomed: false,
+        focused: number == 1,
+        agent_status: status,
+        place: None,
+        agent_label: None,
+        foreground_process: None,
+    }
+}
+
+fn pane_for(workspace: &str, tab_id: &str, pane_id: &str) -> ClientShellPane {
+    ClientShellPane {
+        pane_id: pane_id.into(),
+        workspace_id: workspace.into(),
+        tab_id: tab_id.into(),
+        label: None,
+        cwd: Some("/repo".into()),
+        foreground_cwd: Some("/repo".into()),
+        foreground_process: None,
+        focused: true,
+        right_click_passthrough: false,
+    }
+}
+
+fn agent_for(
+    workspace: &str,
+    tab_id: &str,
+    pane_id: &str,
+    status: AgentStatus,
+    sequence: u64,
+) -> ClientShellAgent {
+    ClientShellAgent {
+        pane_id: pane_id.into(),
+        workspace_id: workspace.into(),
+        tab_id: tab_id.into(),
+        name: None,
+        display_agent: None,
+        agent: Some("pi".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: status,
+        state_change_seq: sequence,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: false,
+    }
+}
+
+#[test]
+fn spaces_rows_show_own_idle_and_done_while_child_works() {
+    for own in [AgentStatus::Idle, AgentStatus::Done] {
+        let projected = tree(
+            vec![
+                ws("a", None, own, false, None, None),
+                ws("b", Some("a"), AgentStatus::Working, false, None, None),
+            ],
+            None,
+        );
+        let (state, rows) = framed(projected);
+        assert_eq!(row_status(&state, &rows, "a"), own);
+        assert_eq!(row_status(&state, &rows, "b"), AgentStatus::Working);
+    }
+}
+
+#[test]
+fn spaces_rows_show_own_working_under_blocked_and_done_descendants_including_collapsed() {
+    let projected = tree(
+        vec![
+            ws("a", None, AgentStatus::Working, false, None, None),
+            ws("b", Some("a"), AgentStatus::Done, false, None, None),
+            ws("c", Some("b"), AgentStatus::Blocked, false, None, None),
+        ],
+        None,
+    );
+    let (state, rows) = framed(projected.clone());
+    assert_eq!(row_status(&state, &rows, "a"), AgentStatus::Working);
+    assert_eq!(row_status(&state, &rows, "b"), AgentStatus::Done);
+    assert_eq!(row_status(&state, &rows, "c"), AgentStatus::Blocked);
+
+    let (collapsed, rows) = framed_with_collapsed(projected, &["workspace-parent:a"]);
+    assert_eq!(visible_workspace_ids(&collapsed), ["a"]);
+    assert_eq!(row_status(&collapsed, &rows, "a"), AgentStatus::Working);
+}
+
+#[test]
+fn spaces_rows_do_not_inherit_active_descendants() {
+    let projected = tree(
+        vec![
+            ws("a", None, AgentStatus::Unknown, false, None, None),
+            ws("b", Some("a"), AgentStatus::Idle, false, None, None),
+            ws("c", Some("b"), AgentStatus::Working, false, None, None),
+        ],
+        None,
+    );
+    let (state, rows) = framed(projected);
+    assert_eq!(row_status(&state, &rows, "a"), AgentStatus::Unknown);
+    assert_eq!(row_status(&state, &rows, "b"), AgentStatus::Idle);
+    assert_eq!(row_status(&state, &rows, "c"), AgentStatus::Working);
+}
+
+#[test]
+fn spaces_rows_keep_independent_sibling_statuses() {
+    let projected = tree(
+        vec![
+            ws("p", None, AgentStatus::Unknown, false, None, None),
+            ws("b", Some("p"), AgentStatus::Blocked, false, None, None),
+            ws("c", Some("p"), AgentStatus::Working, false, None, None),
+        ],
+        None,
+    );
+    let (state, rows) = framed(projected);
+    assert_eq!(row_status(&state, &rows, "p"), AgentStatus::Unknown);
+    assert_eq!(row_status(&state, &rows, "b"), AgentStatus::Blocked);
+    assert_eq!(row_status(&state, &rows, "c"), AgentStatus::Working);
+}
+
+#[test]
+fn spaces_rows_use_priority_of_own_agents_across_tabs() {
+    let mut projected = tree(
+        vec![ws("a", None, AgentStatus::Unknown, true, None, None)],
+        Some("a"),
+    );
+    projected.tabs = vec![
+        tab_for("a", "a:t1", 1, AgentStatus::Working),
+        tab_for("a", "a:t2", 2, AgentStatus::Blocked),
+    ];
+    projected.panes = vec![pane_for("a", "a:t1", "a:p1"), pane_for("a", "a:t2", "a:p2")];
+    projected.agents = vec![
+        agent_for("a", "a:t1", "a:p1", AgentStatus::Working, 1),
+        agent_for("a", "a:t2", "a:p2", AgentStatus::Blocked, 2),
+    ];
+    projected.focused_tab_id = Some("a:t1".into());
+    projected.focused_pane_id = Some("a:p1".into());
+    let (state, rows) = framed(projected);
+    assert_eq!(row_status(&state, &rows, "a"), AgentStatus::Blocked);
+}
+
+#[test]
+fn worktree_group_rows_show_own_statuses_in_group_order() {
+    let projected = tree(
+        vec![
+            ws(
+                "repo",
+                None,
+                AgentStatus::Working,
+                false,
+                None,
+                Some(worktree("repo", false)),
+            ),
+            ws(
+                "linked",
+                None,
+                AgentStatus::Blocked,
+                false,
+                None,
+                Some(worktree("repo", true)),
+            ),
+            ws("child", Some("repo"), AgentStatus::Done, false, None, None),
+        ],
+        None,
+    );
+    let (state, rows) = framed(projected);
+    assert_eq!(visible_workspace_ids(&state), ["repo", "linked", "child"]);
+    assert_eq!(row_status(&state, &rows, "repo"), AgentStatus::Working);
+    assert_eq!(row_status(&state, &rows, "linked"), AgentStatus::Blocked);
+    assert_eq!(row_status(&state, &rows, "child"), AgentStatus::Done);
+    let repo_row = row_prefix(&state, &rows, "repo");
+    assert!(repo_row.starts_with(" ◐"), "{repo_row:?}");
+    assert!(row_prefix(&state, &rows, "linked").starts_with("├ "));
+    assert!(row_prefix(&state, &rows, "child").starts_with("└ "));
+}
+
+#[test]
+fn collapsed_worktree_group_shows_root_and_focused_descendant_own_statuses() {
+    let projected = tree(
+        vec![
+            ws(
+                "repo",
+                None,
+                AgentStatus::Working,
+                false,
+                None,
+                Some(worktree("repo", false)),
+            ),
+            ws(
+                "linked",
+                None,
+                AgentStatus::Blocked,
+                false,
+                None,
+                Some(worktree("repo", true)),
+            ),
+            ws("mid", Some("repo"), AgentStatus::Idle, false, None, None),
+            ws("deep", Some("mid"), AgentStatus::Done, true, None, None),
+        ],
+        Some("deep"),
+    );
+    let (collapsed, rows) = framed_with_collapsed(projected.clone(), &["repo"]);
+    assert_eq!(visible_workspace_ids(&collapsed), ["repo", "deep"]);
+    assert_eq!(row_status(&collapsed, &rows, "repo"), AgentStatus::Working);
+    assert_eq!(row_status(&collapsed, &rows, "deep"), AgentStatus::Done);
+
+    let mut unfocused = projected;
+    unfocused.focused_workspace_id = None;
+    for workspace in &mut unfocused.workspaces {
+        workspace.focused = false;
+    }
+    let (collapsed, rows) = framed_with_collapsed(unfocused, &["repo"]);
+    assert_eq!(visible_workspace_ids(&collapsed), ["repo"]);
+    assert_eq!(row_status(&collapsed, &rows, "repo"), AgentStatus::Working);
+}
+
+#[test]
+fn spaces_parent_status_survives_child_changes_close_and_sibling_appearance() {
+    let initial = tree(
+        vec![
+            ws("a", None, AgentStatus::Idle, true, None, None),
+            ws("b", Some("a"), AgentStatus::Working, false, None, None),
+        ],
+        Some("a"),
+    );
+    let (state, rows) = framed(initial.clone());
+    assert_eq!(row_status(&state, &rows, "a"), AgentStatus::Idle);
+    assert_eq!(row_status(&state, &rows, "b"), AgentStatus::Working);
+
+    let mut changed = initial.clone();
+    changed.revision += 1;
+    changed.workspaces[1].agent_status = AgentStatus::Blocked;
+    let (state, rows) = framed(changed.clone());
+    assert_eq!(row_status(&state, &rows, "a"), AgentStatus::Idle);
+    assert_eq!(row_status(&state, &rows, "b"), AgentStatus::Blocked);
+
+    let mut with_sibling_and_group = changed.clone();
+    with_sibling_and_group.revision += 1;
+    with_sibling_and_group
+        .workspaces
+        .push(ws("s", None, AgentStatus::Blocked, false, None, None));
+    with_sibling_and_group.workspaces.push(ws(
+        "repo",
+        None,
+        AgentStatus::Working,
+        false,
+        None,
+        Some(worktree("repo", false)),
+    ));
+    with_sibling_and_group.workspaces.push(ws(
+        "linked",
+        None,
+        AgentStatus::Blocked,
+        false,
+        None,
+        Some(worktree("repo", true)),
+    ));
+    let (state, rows) = framed(with_sibling_and_group.clone());
+    assert_eq!(row_status(&state, &rows, "a"), AgentStatus::Idle);
+    assert_eq!(row_status(&state, &rows, "b"), AgentStatus::Blocked);
+    assert_eq!(row_status(&state, &rows, "s"), AgentStatus::Blocked);
+    assert_eq!(row_status(&state, &rows, "repo"), AgentStatus::Working);
+    assert_eq!(row_status(&state, &rows, "linked"), AgentStatus::Blocked);
+
+    let mut closed = with_sibling_and_group;
+    closed.revision += 1;
+    closed
+        .workspaces
+        .retain(|workspace| workspace.workspace_id != "b");
+    let (state, rows) = framed(closed);
+    assert!(!visible_workspace_ids(&state).contains(&"b".to_owned()));
+    assert_eq!(row_status(&state, &rows, "a"), AgentStatus::Idle);
+    assert_eq!(row_status(&state, &rows, "s"), AgentStatus::Blocked);
+    assert_eq!(row_status(&state, &rows, "repo"), AgentStatus::Working);
+    assert_eq!(row_status(&state, &rows, "linked"), AgentStatus::Blocked);
 }

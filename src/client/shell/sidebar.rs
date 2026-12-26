@@ -507,8 +507,6 @@ struct Projection {
     parent_of: Vec<Option<usize>>,
     /// Absolute depth: 0 for roots and group roots, 1 for their direct display children.
     depth: Vec<usize>,
-    /// Status aggregated over each node and its whole subtree.
-    aggregated: Vec<crate::api::schema::AgentStatus>,
     focused_index: Option<usize>,
 }
 
@@ -598,71 +596,8 @@ fn project_tree(
     Projection {
         parent_of,
         depth,
-        aggregated: Vec::new(),
         focused_index: None,
     }
-}
-
-fn max_status(
-    a: crate::api::schema::AgentStatus,
-    b: crate::api::schema::AgentStatus,
-) -> crate::api::schema::AgentStatus {
-    if status_priority(b) > status_priority(a) {
-        b
-    } else {
-        a
-    }
-}
-
-/// Postorder status aggregation: a node shows the priority maximum of itself,
-/// every explicit descendant, and (for a group root) its linked worktrees.
-fn aggregate_statuses(
-    snapshot: &ClientShellSnapshot,
-    nodes: &[crate::workspace_tree::WorkspaceNode<'_>],
-    grouped: &HashSet<&str>,
-    explicit: &HashMap<usize, Vec<usize>>,
-    depth: &[usize],
-) -> Vec<crate::api::schema::AgentStatus> {
-    let n = nodes.len();
-    let mut aggregated = snapshot
-        .workspaces
-        .iter()
-        .map(|workspace| workspace.agent_status)
-        .collect::<Vec<_>>();
-    let mut linked = HashMap::<&str, Vec<usize>>::new();
-    for (index, node) in nodes.iter().enumerate() {
-        if node.is_linked_worktree {
-            if let Some(key) = node.worktree_key {
-                linked.entry(key).or_default().push(index);
-            }
-        }
-    }
-    // Children have greater depth than their parent, so descending depth gives
-    // a postorder where every child is aggregated before its parent.
-    let mut order = (0..n).collect::<Vec<_>>();
-    order.sort_by_key(|index| std::cmp::Reverse(depth[*index]));
-    for index in order {
-        let mut best = snapshot.workspaces[index].agent_status;
-        if let Some(kids) = explicit.get(&index) {
-            for kid in kids {
-                best = max_status(best, aggregated[*kid]);
-            }
-        }
-        if !nodes[index].is_linked_worktree {
-            if let Some(key) = nodes[index]
-                .worktree_key
-                .filter(|key| grouped.contains(key))
-            {
-                if let Some(members) = linked.get(key) {
-                    for member in members {
-                        best = max_status(best, snapshot.workspaces[*member].agent_status);
-                    }
-                }
-            }
-        }
-        aggregated[index] = best;
-    }
-    aggregated
 }
 
 /// Whether the node at `index` is collapsed: it has explicit children and its
@@ -717,7 +652,7 @@ fn walk_children(
             index,
             depth,
             last_child,
-            status: projection.aggregated[index],
+            status: snapshot.workspaces[index].agent_status,
         });
         if node_is_collapsed(snapshot, explicit, collapsed_groups, index) {
             if let Some(focused) = projection.focused_descendant(index) {
@@ -725,7 +660,7 @@ fn walk_children(
                     index: focused,
                     depth: projection.depth[focused],
                     last_child: true,
-                    status: projection.aggregated[focused],
+                    status: snapshot.workspaces[focused].agent_status,
                 });
             }
             continue;
@@ -753,8 +688,6 @@ pub(crate) fn workspace_entries(
         .workspaces
         .iter()
         .position(|workspace| workspace.focused);
-    projection.aggregated =
-        aggregate_statuses(snapshot, &nodes, &grouped, &explicit, &projection.depth);
 
     let explicit_child = explicit
         .values()
@@ -783,7 +716,7 @@ pub(crate) fn workspace_entries(
                 index,
                 depth: 0,
                 last_child: false,
-                status: projection.aggregated[index],
+                status: workspace.agent_status,
             });
             if node_is_collapsed(snapshot, &explicit, collapsed_groups, index) {
                 if let Some(focused) = projection.focused_descendant(index) {
@@ -791,7 +724,7 @@ pub(crate) fn workspace_entries(
                         index: focused,
                         depth: projection.depth[focused],
                         last_child: true,
-                        status: projection.aggregated[focused],
+                        status: snapshot.workspaces[focused].agent_status,
                     });
                 }
                 continue;
@@ -830,7 +763,7 @@ pub(crate) fn workspace_entries(
                 index: *parent,
                 depth: 0,
                 last_child: false,
-                status: projection.aggregated[*parent],
+                status: snapshot.workspaces[*parent].agent_status,
             });
         }
         if collapsed_groups.contains(worktree.key.as_str()) {
@@ -848,7 +781,7 @@ pub(crate) fn workspace_entries(
                         index: focused,
                         depth: projection.depth[focused],
                         last_child: true,
-                        status: projection.aggregated[focused],
+                        status: snapshot.workspaces[focused].agent_status,
                     });
                 }
             }

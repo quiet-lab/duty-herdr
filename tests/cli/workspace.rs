@@ -962,3 +962,323 @@ fn workspace_move_reorders_nested_blocks_and_rejects_invalid_targets() {
 
     cleanup_spawned_herdr(herdr, base);
 }
+
+struct EventReader {
+    reader: BufReader<UnixStream>,
+}
+
+impl EventReader {
+    fn open(socket_path: &Path, subscriptions: serde_json::Value) -> Self {
+        let mut stream = UnixStream::connect(socket_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let request = serde_json::json!({
+            "id": "sub_status_own",
+            "method": "events.subscribe",
+            "params": {"subscriptions": subscriptions},
+        });
+        stream.write_all(request.to_string().as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        let mut reader = BufReader::new(stream);
+        let ack = Self::read_json(&mut reader);
+        assert_eq!(ack["id"], "sub_status_own");
+        assert_eq!(ack["result"]["type"], "subscription_started");
+        Self { reader }
+    }
+
+    #[track_caller]
+    fn read_json(reader: &mut BufReader<UnixStream>) -> serde_json::Value {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).expect("read event line");
+        assert!(read > 0, "subscription closed before the expected event");
+        serde_json::from_str(&line).expect("event JSON")
+    }
+
+    #[track_caller]
+    fn until_event(
+        &mut self,
+        expected: &str,
+        matches: impl Fn(&serde_json::Value) -> bool,
+    ) -> Vec<serde_json::Value> {
+        let mut events = Vec::new();
+        loop {
+            let event = Self::read_json(&mut self.reader);
+            let matched = event["event"] == expected && matches(&event);
+            events.push(event);
+            if matched {
+                return events;
+            }
+        }
+    }
+}
+
+fn report_pane_status(socket_path: &Path, pane_id: &str, state: &str) {
+    let response = send_request(
+        socket_path,
+        &serde_json::json!({
+            "id": "req_status",
+            "method": "pane.report_agent",
+            "params": {
+                "pane_id": pane_id,
+                "source": "test",
+                "agent": "pi",
+                "state": state,
+            },
+        })
+        .to_string(),
+    );
+    assert_eq!(response["result"]["type"], "ok");
+}
+
+fn workspace_get_status(socket_path: &Path, workspace_id: &str) -> String {
+    let response = run_cli_json(socket_path, &["workspace", "get", workspace_id]);
+    response["result"]["workspace"]["agent_status"]
+        .as_str()
+        .expect("workspace get agent_status")
+        .to_owned()
+}
+
+fn workspace_list_status(socket_path: &Path, workspace_id: &str) -> String {
+    let response = run_cli_json(socket_path, &["workspace", "list"]);
+    response["result"]["workspaces"]
+        .as_array()
+        .expect("workspace list")
+        .iter()
+        .find(|workspace| workspace["workspace_id"] == workspace_id)
+        .unwrap_or_else(|| panic!("workspace {workspace_id} missing from workspace list"))
+        ["agent_status"]
+        .as_str()
+        .expect("workspace list agent_status")
+        .to_owned()
+}
+
+fn assert_no_workspace_update_for(events: &[serde_json::Value], workspace_id: &str) {
+    assert!(
+        !events.iter().any(|event| {
+            event["event"] == "workspace_updated"
+                && event["data"]["workspace"]["workspace_id"] == workspace_id
+        }),
+        "false workspace.updated for {workspace_id}: {events:?}"
+    );
+}
+
+#[test]
+fn workspace_status_tracks_only_own_agents_across_tree_changes() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+
+    let mkdir = |name: &str| {
+        let dir = base.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir.display().to_string()
+    };
+
+    let parent = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--cwd", &mkdir("parent")],
+    );
+    let parent_id = parent["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parent_pane = parent["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    report_pane_status(&socket_path, &parent_pane, "idle");
+    assert_eq!(workspace_get_status(&socket_path, &parent_id), "idle");
+    assert_eq!(workspace_list_status(&socket_path, &parent_id), "idle");
+
+    let mut events = EventReader::open(
+        &socket_path,
+        serde_json::json!([
+            {"type": "workspace.updated"},
+            {"type": "workspace.created"},
+            {"type": "workspace.closed"}
+        ]),
+    );
+    let child = run_cli_json(
+        &socket_path,
+        &[
+            "workspace",
+            "create",
+            "--parent",
+            &parent_id,
+            "--cwd",
+            &mkdir("child"),
+        ],
+    );
+    let child_id = child["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_pane = child["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created = events.until_event("workspace_created", |event| {
+        event["data"]["workspace"]["workspace_id"] == child_id
+    });
+    assert_no_workspace_update_for(&created, &parent_id);
+    assert_eq!(workspace_get_status(&socket_path, &parent_id), "idle");
+    assert_eq!(workspace_list_status(&socket_path, &parent_id), "idle");
+
+    for (state, status) in [("working", "working"), ("blocked", "blocked")] {
+        let mut child_events = EventReader::open(
+            &socket_path,
+            serde_json::json!([
+                {"type": "workspace.updated"},
+                {"type": "workspace.closed"},
+                {"type": "pane.agent_status_changed", "pane_id": child_pane, "agent_status": status}
+            ]),
+        );
+        report_pane_status(&socket_path, &child_pane, state);
+        let seen = child_events.until_event("pane.agent_status_changed", |event| {
+            event["data"]["pane_id"] == child_pane && event["data"]["agent_status"] == status
+        });
+        assert_no_workspace_update_for(&seen, &parent_id);
+        assert_eq!(workspace_get_status(&socket_path, &parent_id), "idle");
+        assert_eq!(workspace_list_status(&socket_path, &parent_id), "idle");
+        assert_eq!(workspace_get_status(&socket_path, &child_id), status);
+    }
+
+    let mut sibling_events = EventReader::open(
+        &socket_path,
+        serde_json::json!([
+            {"type": "workspace.updated"},
+            {"type": "workspace.created"}
+        ]),
+    );
+    let sibling = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--cwd", &mkdir("sibling")],
+    );
+    let sibling_id = sibling["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sibling_pane = sibling["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created_sibling = sibling_events.until_event("workspace_created", |event| {
+        event["data"]["workspace"]["workspace_id"] == sibling_id
+    });
+    assert_no_workspace_update_for(&created_sibling, &parent_id);
+    let mut sibling_status_events = EventReader::open(
+        &socket_path,
+        serde_json::json!([
+            {"type": "workspace.updated"},
+            {"type": "pane.agent_status_changed", "pane_id": sibling_pane, "agent_status": "blocked"}
+        ]),
+    );
+    report_pane_status(&socket_path, &sibling_pane, "blocked");
+    let sibling_changed = sibling_status_events.until_event("pane.agent_status_changed", |event| {
+        event["data"]["pane_id"] == sibling_pane && event["data"]["agent_status"] == "blocked"
+    });
+    assert_no_workspace_update_for(&sibling_changed, &parent_id);
+    assert_eq!(workspace_get_status(&socket_path, &parent_id), "idle");
+    assert_eq!(workspace_get_status(&socket_path, &sibling_id), "blocked");
+
+    let repo = base.join("repo");
+    create_committed_repo(&repo);
+    let root = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--cwd", repo.to_str().unwrap()],
+    );
+    let root_id = root["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root_pane = root["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    report_pane_status(&socket_path, &root_pane, "idle");
+    assert_eq!(workspace_get_status(&socket_path, &root_id), "idle");
+
+    let checkout = base.join("checkout");
+    let mut linked_events = EventReader::open(
+        &socket_path,
+        serde_json::json!([
+            {"type": "workspace.updated"},
+            {"type": "workspace.created"}
+        ]),
+    );
+    let linked = run_cli_json(
+        &socket_path,
+        &[
+            "worktree",
+            "create",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--branch",
+            "worktree/status-own",
+            "--path",
+            checkout.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let linked_id = linked["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let opened = linked_events.until_event("workspace_created", |event| {
+        event["data"]["workspace"]["workspace_id"] == linked_id
+    });
+    assert_no_workspace_update_for(&opened, &parent_id);
+    assert_no_workspace_update_for(&opened, &sibling_id);
+    for event in &opened {
+        if event["event"] == "workspace_updated"
+            && event["data"]["workspace"]["workspace_id"] == root_id
+        {
+            assert_eq!(event["data"]["workspace"]["agent_status"], "idle");
+        }
+    }
+    assert_eq!(workspace_get_status(&socket_path, &root_id), "idle");
+
+    let linked_pane = linked["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut linked_status_events = EventReader::open(
+        &socket_path,
+        serde_json::json!([
+            {"type": "workspace.updated"},
+            {"type": "pane.agent_status_changed", "pane_id": linked_pane, "agent_status": "blocked"}
+        ]),
+    );
+    report_pane_status(&socket_path, &linked_pane, "blocked");
+    let linked_changed = linked_status_events.until_event("pane.agent_status_changed", |event| {
+        event["data"]["pane_id"] == linked_pane && event["data"]["agent_status"] == "blocked"
+    });
+    assert_no_workspace_update_for(&linked_changed, &root_id);
+    assert_no_workspace_update_for(&linked_changed, &parent_id);
+    assert_eq!(workspace_get_status(&socket_path, &root_id), "idle");
+    assert_eq!(workspace_get_status(&socket_path, &linked_id), "blocked");
+    assert_eq!(workspace_list_status(&socket_path, &root_id), "idle");
+
+    let mut close_events = EventReader::open(
+        &socket_path,
+        serde_json::json!([
+            {"type": "workspace.updated"},
+            {"type": "workspace.closed"}
+        ]),
+    );
+    let closed = run_cli(&socket_path, &["workspace", "close", &child_id]);
+    assert!(closed.status.success());
+    let closed_seen = close_events.until_event("workspace_closed", |event| {
+        event["data"]["workspace_id"] == child_id
+    });
+    assert_no_workspace_update_for(&closed_seen, &parent_id);
+    assert_eq!(workspace_get_status(&socket_path, &parent_id), "idle");
+    assert_eq!(workspace_list_status(&socket_path, &parent_id), "idle");
+
+    cleanup_spawned_herdr(herdr, base);
+}
