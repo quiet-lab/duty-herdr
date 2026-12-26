@@ -53,7 +53,7 @@
 #### Scenario: Повтор выбора и retry идемпотентны
 - **GIVEN** установленные актуальные ассеты OpenCode, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой сессией и fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и V2 TUI-плагин уже сообщил выбранную корневую сессию
 - **WHEN** публичная точка входа V2 TUI-плагина повторяет выбор той же корневой сессии и retry отчёта выбора
-- **THEN** fake socket получает отчёты только с `agent_session_id` той же корневой сессии и `session_start_source=select`, а корневая сессия остаётся выбранной и не заменяется
+- **THEN** fake socket получает отчёты только с `agent_session_id` той же корневой сессии, session-отчёты несут `session_start_source=select`, а корневая сессия остаётся выбранной и не заменяется
 
 #### Scenario: Выбор дочерней сессии не заменяет корневую
 - **GIVEN** установленные актуальные ассеты OpenCode, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой и дочерней сессиями и fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и V2 TUI-плагин выбрал корневую сессию
@@ -71,25 +71,30 @@
 - **THEN** прежние методы, поля и переходы V1 остаются совместимыми, включая последовательности state-only отчётов V1 server hooks без предварительного session-отчёта; живой V1 probe не требуется
 
 ### Requirement: AIR-4. Server plugin локального lifecycle OpenCode
-В V2 entrypoint 2.2.0 server plugin SHALL для `opencode run`/`opencode mini --standalone` на событии с идентификатором сессии сообщать корневую сессию через `pane.report_agent_session` с `session_start_source=startup` до обработки первого state-bearing события (не позже первого state-отчёта). Legacy V1-формы `--mini` сохраняются для V1 compatibility без V2-гарантий. V1 hooks сохраняют state-only отчёты; без плагина или сессии остаётся fallback. Применение/authority — `agent-session-authority`.
+V2 server plugin SHALL для `opencode run`/`mini --standalone` на первом поддерживаемом state-bearing событии с идентификатором сессии сообщать корневую сессию через `pane.report_agent_session` с `session_start_source=startup` и `seq` общего счётчика, меньшим `seq` первого state-отчёта, не позже него. Legacy `--mini` — V1 compatibility без V2-гарантий. V1 hooks MUST сохранять state-only отчёты; без плагина или сессии MUST сохраняться fallback. Применение/authority — `agent-session-authority`.
 
 #### Scenario: Локальный lifecycle сообщает сессию с распознанным источником
 - **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс с argv `opencode run` или `opencode mini --standalone`
 - **WHEN** публичная точка входа V2 server plugin получает первое поддерживаемое событие плагина новой сессии, несущее состояние (state-bearing) и идентификатор сессии
-- **THEN** fake socket получает `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `agent_session_id` корневой сессии и `session_start_source=startup` раньше `pane.report_agent` с первым state-отчётом этой сессии, без требования TUI-плагина
+- **THEN** fake socket получает `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `agent_session_id` корневой сессии, `session_start_source=startup` и `seq`, меньшим `seq` первого state-отчёта этой сессии, раньше `pane.report_agent` с первым state-отчётом этой сессии, без требования TUI-плагина
 
 #### Scenario: Повтор события той же сессии идемпотентен
 - **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), процесс с argv `opencode run` или `opencode mini --standalone` и обработанное первое state-bearing событие новой сессии
-- **WHEN** публичная точка входа V2 server plugin получает повторное поддерживаемое событие с тем же идентификатором сессии
+- **WHEN** публичная точка входа V2 server plugin получает повторное поддерживаемое state-bearing событие с тем же идентификатором сессии
 - **THEN** fake socket содержит один `pane.report_agent_session` с идентификатором корневой сессии и `session_start_source=startup`, повторное событие не отправляет новый session-отчёт и не заменяет сессию
 
 ### Requirement: AIR-4A. Дочерняя сессия в локальном lifecycle
-Для события дочерней сессии V2 server plugin SHALL сообщать идентификатор корневой сессии; дедупликация session-отчёта MUST идти по входящему идентификатору сессии, при этом отчёт MUST содержать идентификатор корневой сессии; повтор события той же дочерней сессии MUST NOT создавать новый session-отчёт, а дочерняя сессия MUST NOT заменять корневую. State-отчёт SHALL отправляться только для события с состоянием.
+Для state-bearing события дочерней сессии V2 server plugin SHALL сообщать корневую сессию: session-отчёт MUST содержать `agent_session_id` корневой сессии, `session_start_source=startup` и `seq` общего счётчика меньше `seq` первого state-отчёта; дедупликация MUST идти по входящему идентификатору; повтор MUST NOT создавать session-отчёт, дочерняя сессия MUST NOT заменять корневую. State-отчёт SHALL быть только для события с состоянием. При неизвестном корне оба отчёта MUST NOT отправляться.
 
 #### Scenario: Событие дочерней сессии сообщает корневую
 - **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой и дочерней сессиями, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), процесс с argv `opencode run` или `opencode mini --standalone`, корневая сессия уже сообщена отчётом `pane.report_agent_session` с `session_start_source=startup` и обработано её первое state-bearing событие
 - **WHEN** публичная точка входа V2 server plugin получает state-bearing событие дочерней сессии с новым входящим идентификатором, затем повтор того же события дочерней сессии
-- **THEN** session- и state-отчёты дочернего события содержат `agent_session_id` корневой сессии, а не дочерний идентификатор, первое событие дочерней сессии добавляет session-отчёт с идентификатором корневой сессии, повтор события той же дочерней сессии новый session-отчёт не создаёт, а корневая сессия не заменяется
+- **THEN** session- и state-отчёты дочернего события содержат `agent_session_id` корневой сессии, а не дочерний идентификатор, session-отчёт несёт `session_start_source=startup` и `seq`, меньший `seq` первого state-отчёта этой сессии, первое событие дочерней сессии добавляет session-отчёт с идентификатором корневой сессии, повтор события той же дочерней сессии новый session-отчёт не создаёт, а корневая сессия не заменяется
+
+#### Scenario: Неизвестный корень дочерней сессии не отправляет отчёты
+- **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0 с корневой и дочерней сессиями, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), процесс с argv `opencode run` или `opencode mini --standalone` и дочерняя сессия, корень которой не определяется
+- **WHEN** публичная точка входа V2 server plugin получает state-bearing событие этой дочерней сессии
+- **THEN** fake socket не получает session- и state-отчётов для этого события, а дочерний идентификатор не сообщается
 
 #### Scenario: Общие серверы и TUI не входят в локальный lifecycle
 - **GIVEN** установленный актуальный server plugin, управляемый двойник публичного API и событий OpenCode 2.2.0, fake Herdr Unix socket, реализованный Bun-двойником `node:net` (`mock.module("node:net")`), и процесс `serve`, `web`, `attach` или TUI-worker
@@ -97,6 +102,6 @@
 - **THEN** server plugin не отправляет session- и state-отчёты, а выбор корневой сессии остаётся у TUI-плагина
 
 #### Scenario: Отсутствие плагина или сессии сохраняет fallback
-- **GIVEN** server plugin не установлен или поддерживаемое событие плагина с идентификатором сессии отсутствует
+- **GIVEN** server plugin не установлен или поддерживаемое state-bearing событие плагина с идентификатором сессии отсутствует
 - **WHEN** запускается `opencode run` или `opencode mini --standalone`
 - **THEN** session-отчёт OpenCode не отправляется, `agent_session` не устанавливается, и Herdr сохраняет экранный fallback

@@ -8,13 +8,13 @@
 
 ### Requirement: Применение отчётов полного lifecycle независимо от порядка и нативного статуса (ASA-1)
 
-Отчёты полного lifecycle SHALL применяться при живом процессе в любом порядке отчёта и OSC, включая OSC до обнаружения и активный нативный статус. Session-отчёт SHALL применять `agent_session`, не создавая authority; authority появляется с первым валидным state-отчётом. Нативный статус подавляет экранный fallback, но MUST NOT отменять валидные отчёты; пока активен, он определяет `agent_status`, а hook state сохраняется после `clear`. Доказательство процесса — `agent-program-status` (APS-3).
+Валидные отчёты полного lifecycle с допустимым `seq` (кроме OpenCode `select` без `seq`) SHALL применяться при живом процессе в любом порядке отчёта и OSC, включая OSC до обнаружения и активный нативный статус; устаревший `seq` — ASA-3.1. Session-отчёт задаёт `agent_session`; authority — с первым валидным state-отчётом. Нативный статус подавляет fallback, но MUST NOT отменять отчёты; пока активен, определяет `agent_status`, hook state сохраняется после `clear`. Доказательство процесса — APS-3.
 
 #### Scenario: ASA-1.1 Pi startup при активном нативном статусе
 
 - **GIVEN** панель с живым процессом Pi и активным нативным статусом программы
 - **WHEN** агент отправляет `pane.report_agent_session` с `source=herdr:pi`, `agent=pi`, `session_start_source=startup`, путём сессии и `seq`, затем `pane.report_agent` с состоянием `working` и возрастающим `seq`
-- **THEN** после обработки событий `pane.get` и `agent.get` содержат эту `agent_session`, authority полного lifecycle активна и удерживается; пока активен нативный статус, эффективный `agent_status` определяется им, а последний валидный hook state `working` сохраняется (его действие после `state=clear` проверяет ASA-1.8)
+- **THEN** после обработки событий `pane.get` и `agent.get` содержат эту `agent_session`, authority полного lifecycle активна и удерживается; пока активен нативный статус, эффективный `agent_status` определяется им, а действие сохранённого hook state `working` после `state=clear` проверяет ASA-1.8
 
 #### Scenario: ASA-1.2 OpenCode select без seq идемпотентен
 
@@ -44,7 +44,7 @@
 
 - **GIVEN** панель с живым процессом OpenCode, активным нативным статусом программы `idle` и применённой сессией OpenCode из `select` без `seq`, authority полного lifecycle ещё нет
 - **WHEN** приходит `pane.report_agent` с `source=herdr:opencode`, `agent=opencode`, тем же идентификатором сессии, состоянием `working` и `seq`
-- **THEN** authority полного lifecycle активна и удерживается, `agent_session` сохраняется, эффективный `agent_status` остаётся `idle`, пока активен нативный статус, а последний валидный hook state `working` сохраняется (его действие после `state=clear` проверяет ASA-1.8)
+- **THEN** authority полного lifecycle активна и удерживается, `agent_session` сохраняется, эффективный `agent_status` остаётся `idle`, пока активен нативный статус, а действие сохранённого hook state `working` после `state=clear` проверяет ASA-1.8
 
 #### Scenario: ASA-1.10 OpenCode startup после обнаружения процесса
 
@@ -52,9 +52,15 @@
 - **WHEN** после обнаружения процесса приходят `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `session_start_source=startup`, новым идентификатором сессии B и `seq`, затем `pane.report_agent` с идентификатором сессии B, состоянием `working` и большим `seq`
 - **THEN** новая `agent_session` B заменяет A, authority полного lifecycle активна и удерживается, а эффективный `agent_status` равен `working`
 
+#### Scenario: ASA-1.12 Повтор OpenCode startup с тем же идентификатором идемпотентен
+
+- **GIVEN** панель с распознанным живым процессом OpenCode, применённой сессией A и authority полного lifecycle
+- **WHEN** приходит `pane.report_agent_session` с `source=herdr:opencode`, `agent=opencode`, `session_start_source=startup`, тем же идентификатором A и валидным `seq`
+- **THEN** `agent_session` остаётся A, сессия не заменяется, authority полного lifecycle остаётся активной и удерживается
+
 ### Requirement: Удержание отчёта до обнаружения соответствующего процесса (ASA-1A)
 
-Отчёт полного lifecycle, пришедший до обнаружения процесса (включая OpenCode `select` без `seq` и случай OSC до обнаружения), SHALL удерживаться до появления соответствующего живого процесса и применяться после его распознавания: session-отчёт применяет `agent_session`, не создавая authority, а authority появляется с первым валидным state-отчётом. Отчёт без соответствующего живого процесса MUST NOT применяться и создавать `agent_session` или authority; API может отвечать `ok` (ASA-3.3).
+Валидный отчёт полного lifecycle с допустимым `seq` (кроме OpenCode `select` без `seq`), пришедший до обнаружения процесса, включая OSC до обнаружения, SHALL удерживаться до появления соответствующего живого процесса и применяться после него; устаревший `seq` — ASA-3.1. Session-отчёт даёт только `agent_session`; authority — с первым валидным state-отчётом. Без соответствующего живого процесса отчёт MUST NOT применяться и создавать `agent_session`/authority; API может отвечать `ok` (ASA-3.3).
 
 #### Scenario: ASA-1.6 Startup с seq до обнаружения процесса
 
@@ -144,11 +150,17 @@ Session-only интеграции и reserved native state источники, �
 
 Применённая `agent_session` SHALL сохраняться в снимке и восстанавливаться существующей командой resume Pi/OMP/OpenCode/Claude с приоритетом `resume_argv`. При `resume_agents_on_restore=false` или отсутствии сессии и команды resume агент MUST NOT запускаться. Новых полей снимка, API и команд MUST NOT вводиться.
 
-#### Scenario: ASA-5.1 Восстановление встроенной командой и приоритет resume_argv
+#### Scenario: ASA-5.1 Восстановление встроенной командой
 
-- **GIVEN** панель с применённой `agent_session` одного из источников Pi, OMP, OpenCode или Claude и изолированный сервер с исполняемым файлом-двойником агента, записывающим argv
+- **GIVEN** панель с применённой `agent_session` одного из источников Pi, OMP, OpenCode или Claude без записанного `resume_argv` и изолированный сервер с исполняемым файлом-двойником агента, записывающим argv
 - **WHEN** сервер останавливается и запускается restore с `resume_agents_on_restore=true`
-- **THEN** двойник получает существующую команду resume: Pi `pi --session <path|id>`, OMP `omp --resume=<path|id>`, OpenCode `opencode --session <id>` или Claude `claude --resume <id>`; `agent.get` после старта содержит `agent_session`; при наличии валидного `resume_argv` двойник получает именно его аргументы
+- **THEN** двойник получает существующую команду resume: Pi `pi --session <path|id>`, OMP `omp --resume=<path|id>`, OpenCode `opencode --session <id>` или Claude `claude --resume <id>`; `agent.get` после старта содержит `agent_session`
+
+#### Scenario: ASA-5.1a Приоритет валидного resume_argv
+
+- **GIVEN** панель с применённой `agent_session` и записанным валидным `resume_argv` и изолированный сервер с исполняемым файлом-двойником агента, записывающим argv
+- **WHEN** сервер останавливается и запускается restore с `resume_agents_on_restore=true`
+- **THEN** двойник получает именно аргументы `resume_argv`, а `agent.get` после старта содержит `agent_session`
 
 #### Scenario: ASA-5.2 Настройка false и отсутствие сессии
 
@@ -166,10 +178,16 @@ Session-only интеграции и reserved native state источники, �
 - **WHEN** `pane.report_agent` или `pane.report_agent_session` получает невалидный `resume_argv`
 - **THEN** ответ синхронно содержит ошибку `invalid_resume_argv`, отчёт не ставится, а `agent_session`, authority и состояние панели не меняются
 
-#### Scenario: ASA-5.4 resume_argv от source, не удерживающего панель
+#### Scenario: ASA-5.4 report_agent без нового идентификатора сессии
 
 - **GIVEN** панель удерживается другим source/authority
-- **WHEN** вызывается применяемый к панели отчёт (`pane.report_agent` без нового идентификатора сессии либо `pane.report_agent_session` от неофициального source, идентификатор которого не образует ссылку сессии) с валидным `resume_argv` от source, который панель не удерживает
+- **WHEN** вызывается применяемый к панели `pane.report_agent` без нового идентификатора сессии с валидным `resume_argv` от source, который панель не удерживает
+- **THEN** ответ содержит ошибку `resume_not_accepted`, команда resume не принимается, а остальные правила владельца сохраняются: `agent_session` и authority прежнего владельца не заменяются
+
+#### Scenario: ASA-5.4a report_agent_session от неофициального source
+
+- **GIVEN** панель удерживается другим source/authority
+- **WHEN** вызывается применяемый к панели `pane.report_agent_session` от неофициального source, идентификатор которого не образует ссылку сессии, с валидным `resume_argv` от source, который панель не удерживает
 - **THEN** ответ содержит ошибку `resume_not_accepted`, команда resume не принимается, а остальные правила владельца сохраняются: `agent_session` и authority прежнего владельца не заменяются
 
 #### Scenario: ASA-5.5 Новый неприменённый session-отчёт не записывает resume_argv
