@@ -633,11 +633,13 @@ fn walk_children(
         members: Vec<usize>,
         depth: usize,
         next: usize,
+        ancestor_continues: Vec<bool>,
     }
     let mut stack = vec![Frame {
         members: children,
         depth,
         next: 0,
+        ancestor_continues: Vec::new(),
     }];
     while let Some(frame) = stack.last_mut() {
         if frame.next >= frame.members.len() {
@@ -646,20 +648,29 @@ fn walk_children(
         }
         let index = frame.members[frame.next];
         let depth = frame.depth;
+        let ancestor_continues = frame.ancestor_continues.clone();
         frame.next += 1;
         let last_child = frame.next >= frame.members.len();
         entries.push(WorkspaceEntry {
             index,
             depth,
             last_child,
+            ancestor_continues: ancestor_continues.clone(),
             status: snapshot.workspaces[index].agent_status,
         });
         if node_is_collapsed(snapshot, explicit, collapsed_groups, index) {
             if let Some(focused) = projection.focused_descendant(index) {
+                let focused_depth = projection.depth[focused];
+                let mut focused_ancestors = ancestor_continues.clone();
+                if depth >= 1 {
+                    focused_ancestors.push(!last_child);
+                }
+                focused_ancestors.resize(focused_depth.saturating_sub(1), false);
                 entries.push(WorkspaceEntry {
                     index: focused,
-                    depth: projection.depth[focused],
+                    depth: focused_depth,
                     last_child: true,
+                    ancestor_continues: focused_ancestors,
                     status: snapshot.workspaces[focused].agent_status,
                 });
             }
@@ -667,10 +678,15 @@ fn walk_children(
         }
         let kids = explicit.get(&index).cloned().unwrap_or_default();
         if !kids.is_empty() {
+            let mut child_ancestors = ancestor_continues;
+            if depth >= 1 {
+                child_ancestors.push(!last_child);
+            }
             stack.push(Frame {
                 members: kids,
                 depth: depth + 1,
                 next: 0,
+                ancestor_continues: child_ancestors,
             });
         }
     }
@@ -716,14 +732,17 @@ pub(crate) fn workspace_entries(
                 index,
                 depth: 0,
                 last_child: false,
+                ancestor_continues: Vec::new(),
                 status: workspace.agent_status,
             });
             if node_is_collapsed(snapshot, &explicit, collapsed_groups, index) {
                 if let Some(focused) = projection.focused_descendant(index) {
+                    let focused_depth = projection.depth[focused];
                     entries.push(WorkspaceEntry {
                         index: focused,
-                        depth: projection.depth[focused],
+                        depth: focused_depth,
                         last_child: true,
+                        ancestor_continues: vec![false; focused_depth.saturating_sub(1)],
                         status: snapshot.workspaces[focused].agent_status,
                     });
                 }
@@ -763,6 +782,7 @@ pub(crate) fn workspace_entries(
                 index: *parent,
                 depth: 0,
                 last_child: false,
+                ancestor_continues: Vec::new(),
                 status: snapshot.workspaces[*parent].agent_status,
             });
         }
@@ -777,10 +797,12 @@ pub(crate) fn workspace_entries(
                         .any(|root| projection.focused_descendant(*root) == Some(focused));
                 let is_root = roots.contains(&focused);
                 if in_group && !is_root {
+                    let focused_depth = projection.depth[focused];
                     entries.push(WorkspaceEntry {
                         index: focused,
-                        depth: projection.depth[focused],
+                        depth: focused_depth,
                         last_child: true,
+                        ancestor_continues: vec![false; focused_depth.saturating_sub(1)],
                         status: snapshot.workspaces[focused].agent_status,
                     });
                 }
@@ -945,21 +967,43 @@ impl WorkspaceRows {
     }
 }
 
-/// Two-space indent plus the branch connector of a first line at `depth` (≥ 1).
-fn tree_first_prefix(depth: usize, last_child: bool) -> String {
-    let mut prefix = "  ".repeat(depth - 1);
-    prefix.push_str(if last_child { "└ " } else { "├ " });
+/// Columns of ancestor branches: `│ ` where the ancestor's trunk continues
+/// below its subtree, otherwise two spaces.
+fn tree_ancestor_prefix(ancestor_continues: &[bool]) -> String {
+    let mut prefix = String::with_capacity(ancestor_continues.len() * 3);
+    for &continues in ancestor_continues {
+        prefix.push_str(if continues { "│ " } else { "  " });
+    }
     prefix
 }
 
-/// Continuation line: the connector is replaced by two spaces, leaving `2 × depth` spaces.
-fn tree_continuation_prefix(depth: usize) -> String {
-    "  ".repeat(depth)
+/// First line of a node: ancestor columns plus its own branch connector.
+fn tree_first_prefix(entry: &WorkspaceEntry) -> String {
+    let mut prefix = tree_ancestor_prefix(&entry.ancestor_continues);
+    if entry.depth > 0 {
+        prefix.push_str(if entry.last_child { "└ " } else { "├ " });
+    }
+    prefix
+}
+
+/// Continuation line of a multi-row node: ancestor columns plus `│ ` when the
+/// node still has a visible sibling below its subtree, otherwise two spaces.
+fn tree_continuation_prefix(entry: &WorkspaceEntry) -> String {
+    let mut prefix = tree_ancestor_prefix(&entry.ancestor_continues);
+    if entry.depth > 0 {
+        prefix.push_str(if entry.last_child { "  " } else { "│ " });
+    }
+    prefix
 }
 
 /// The active non-first tab is drawn as a leaf child one level below the block.
-fn tree_tab_prefix(depth: usize) -> String {
-    format!("{}└ ", "  ".repeat(depth))
+fn tree_tab_prefix(entry: &WorkspaceEntry) -> String {
+    let mut prefix = tree_ancestor_prefix(&entry.ancestor_continues);
+    if entry.depth > 0 {
+        prefix.push_str(if entry.last_child { "  " } else { "│ " });
+    }
+    prefix.push_str("└ ");
+    prefix
 }
 
 pub(in crate::client::shell) fn workspace_rows(
@@ -1061,14 +1105,14 @@ pub(in crate::client::shell) fn render_workspace_rows(
                 x,
                 y,
                 area.right(),
-                &tree_tab_prefix(entry.depth),
+                &tree_tab_prefix(entry),
                 Style::default().fg(palette.overlay0),
             );
         } else if entry.depth > 0 {
             let prefix = if row_index == 0 {
-                tree_first_prefix(entry.depth, entry.last_child)
+                tree_first_prefix(entry)
             } else {
-                tree_continuation_prefix(entry.depth)
+                tree_continuation_prefix(entry)
             };
             x = put_segment(
                 buffer,
@@ -1078,10 +1122,8 @@ pub(in crate::client::shell) fn render_workspace_rows(
                 &prefix,
                 Style::default().fg(palette.overlay0),
             );
-        } else if row_index == 0 {
-            x = x.saturating_add(1);
-        } else {
-            x = x.saturating_add(3);
+        } else if row_index > 0 {
+            x = x.saturating_add(2);
         }
         let highlighted = focused || dragged;
         let workspace_style = Style::default()

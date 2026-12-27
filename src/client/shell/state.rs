@@ -998,12 +998,15 @@ pub(super) fn release_notes_state(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct WorkspaceEntry {
     pub(super) index: usize,
     /// Absolute depth: 0 for a top-level node, 1 for its direct children.
     pub(super) depth: usize,
     pub(super) last_child: bool,
+    /// For each ancestor level from 1 to `depth - 1`: whether that ancestor
+    /// has a visible sibling below its subtree, so its vertical trunk continues.
+    pub(super) ancestor_continues: Vec<bool>,
     /// Own agent status of the workspace from its panes and tabs.
     pub(super) status: crate::api::schema::AgentStatus,
 }
