@@ -126,15 +126,98 @@ fn connector_indent_follows_absolute_depth() {
     let (state, rows) = composed(projected);
     // depth 1, not last sibling -> `├ ` right at the block start.
     assert!(row_prefix(&state, &rows, "b").starts_with("├ "));
-    // depth 2, only child -> two spaces before `└ `.
-    assert!(row_prefix(&state, &rows, "c").starts_with("  └ "));
+    // depth 2, only child -> ancestor trunk continues, then `└ `.
+    assert!(row_prefix(&state, &rows, "c").starts_with("│ └ "));
     // depth 1, last sibling -> `└ ` with no leading spaces.
     assert!(row_prefix(&state, &rows, "e").starts_with("└ "));
-    // A root carries no branch connector.
-    assert!(
-        !row_prefix(&state, &rows, "a").starts_with("├")
-            && !row_prefix(&state, &rows, "a").starts_with("└")
+    // The root status icon starts in the tree-line column, without indent or connector.
+    let root = row_prefix(&state, &rows, "a");
+    assert!(!root.starts_with(' '), "{root:?}");
+    assert!(!root.starts_with('├') && !root.starts_with('└'), "{root:?}");
+}
+
+#[test]
+fn branches_stay_connected_across_nested_nodes() {
+    // root has two chains of three nested workspaces: a1->a2->a3 and b1->b2->b3.
+    let projected = tree(
+        vec![
+            ws("root", None, AgentStatus::Idle, false, None, None),
+            ws("a1", Some("root"), AgentStatus::Idle, false, None, None),
+            ws("a2", Some("a1"), AgentStatus::Idle, false, None, None),
+            ws("a3", Some("a2"), AgentStatus::Idle, false, None, None),
+            ws("b1", Some("root"), AgentStatus::Idle, false, None, None),
+            ws("b2", Some("b1"), AgentStatus::Idle, false, None, None),
+            ws("b3", Some("b2"), AgentStatus::Idle, false, None, None),
+        ],
+        None,
     );
+    let (state, rows) = composed(projected);
+    let root = row_prefix(&state, &rows, "root");
+    assert!(!root.starts_with(' '), "{root:?}");
+    assert!(row_prefix(&state, &rows, "a1").starts_with("├ "));
+    assert!(row_prefix(&state, &rows, "a2").starts_with("│ └ "));
+    assert!(row_prefix(&state, &rows, "a3").starts_with("│   └ "));
+    assert!(row_prefix(&state, &rows, "b1").starts_with("└ "));
+    assert!(row_prefix(&state, &rows, "b2").starts_with("  └ "));
+    assert!(row_prefix(&state, &rows, "b3").starts_with("    └ "));
+}
+
+#[test]
+fn collapsed_focused_descendant_keeps_visible_ancestor_trunk() {
+    // a has children b and e; b -> c -> d, focus d, b collapsed.
+    // b is not last, so its trunk column stays visible beside the hidden path.
+    let projected = tree(
+        vec![
+            ws("a", None, AgentStatus::Idle, false, None, None),
+            ws("b", Some("a"), AgentStatus::Idle, false, None, None),
+            ws("c", Some("b"), AgentStatus::Idle, false, None, None),
+            ws("d", Some("c"), AgentStatus::Idle, true, None, None),
+            ws("e", Some("a"), AgentStatus::Idle, false, None, None),
+        ],
+        Some("d"),
+    );
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.collapsed_groups.insert("workspace-parent:b".into());
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    let frame = state.compose(106, 24).expect("collapsed frame");
+    let rows = frame_rows(&frame);
+    assert!(row_prefix(&state, &rows, "d").starts_with("│   └ "));
+}
+
+#[test]
+fn active_later_tab_keeps_ancestor_trunks() {
+    let mut projected = tree(
+        vec![
+            ws("a", None, AgentStatus::Idle, false, None, None),
+            ws("b", Some("a"), AgentStatus::Idle, false, None, None),
+            ws("e", Some("a"), AgentStatus::Idle, false, None, None),
+        ],
+        None,
+    );
+    let mut first = projected.tabs[0].clone();
+    first.tab_id = "b:tab_1".into();
+    first.workspace_id = "b".into();
+    let mut second = first.clone();
+    second.tab_id = "b:tab_2".into();
+    second.number = 2;
+    second.place = Some("notes".into());
+    second.foreground_process = Some("htop".into());
+    projected.tabs = vec![first, second];
+    projected.workspaces[0].active_tab_id = "a:tab_1".into();
+    projected.workspaces[1].active_tab_id = "b:tab_2".into();
+    let (state, rows) = composed(projected);
+    let hit = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|hit| hit.workspace_id == "b")
+        .expect("b hit");
+    let tab_row = rows[usize::from(hit.rect.y + 1)]
+        .chars()
+        .skip(usize::from(hit.rect.x))
+        .collect::<String>();
+    assert!(tab_row.starts_with("│ └ "), "{tab_row:?}");
 }
 
 #[test]
@@ -336,6 +419,52 @@ fn nested_continuation_row_has_two_spaces_per_depth_without_connector() {
         !second.starts_with("    ├")
             && !second.starts_with("    └")
             && !second.starts_with("    │")
+    );
+}
+
+#[test]
+fn multirow_branch_keeps_trunk_bars() {
+    let mut config = Config::default();
+    config.ui.sidebar.spaces.rows = vec![
+        vec![
+            crate::config::SpaceSidebarToken::StateIcon,
+            crate::config::SpaceSidebarToken::Workspace,
+        ],
+        vec![crate::config::SpaceSidebarToken::StateText],
+    ];
+    // a children b,e; b children c,d. Both b and c have following siblings.
+    let projected = tree(
+        vec![
+            ws("a", None, AgentStatus::Idle, false, None, None),
+            ws("b", Some("a"), AgentStatus::Idle, false, None, None),
+            ws("c", Some("b"), AgentStatus::Idle, false, None, None),
+            ws("d", Some("b"), AgentStatus::Idle, false, None, None),
+            ws("e", Some("a"), AgentStatus::Idle, false, None, None),
+        ],
+        None,
+    );
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    let frame = state.compose(106, 24).expect("frame");
+    let rows = frame_rows(&frame);
+    let c = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|hit| hit.workspace_id == "c")
+        .expect("c hit");
+    let line = |row: u16| {
+        rows[usize::from(row)]
+            .chars()
+            .skip(usize::from(c.rect.x))
+            .collect::<String>()
+    };
+    assert!(line(c.rect.y).starts_with("│ ├ "), "{:?}", line(c.rect.y));
+    assert!(
+        line(c.rect.y + 1).starts_with("│ │ "),
+        "{:?}",
+        line(c.rect.y + 1)
     );
 }
 
@@ -887,7 +1016,7 @@ fn worktree_group_rows_show_own_statuses_in_group_order() {
     assert_eq!(row_status(&state, &rows, "linked"), AgentStatus::Blocked);
     assert_eq!(row_status(&state, &rows, "child"), AgentStatus::Done);
     let repo_row = row_prefix(&state, &rows, "repo");
-    assert!(repo_row.starts_with(" ◐"), "{repo_row:?}");
+    assert!(repo_row.starts_with("◐"), "{repo_row:?}");
     assert!(row_prefix(&state, &rows, "linked").starts_with("├ "));
     assert!(row_prefix(&state, &rows, "child").starts_with("└ "));
 }

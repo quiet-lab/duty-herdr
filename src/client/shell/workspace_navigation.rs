@@ -117,6 +117,7 @@ impl ClientShellState {
                         index,
                         depth: 0,
                         last_child: false,
+                        ancestor_continues: Vec::new(),
                         status: snapshot.workspaces[index].agent_status,
                     })
                     .collect()
