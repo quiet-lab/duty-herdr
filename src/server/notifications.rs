@@ -10,6 +10,13 @@ pub(crate) fn should_forward_toast_to_clients(delivery: config::ToastDelivery) -
     toast_notify_kind(delivery).is_some()
 }
 
+/// Builds the flat `title: body` toast string forwarded to terminal/system
+/// clients, including the full NeedsAttention message body when present.
+pub(crate) fn toast_flat_message(toast: &crate::app::state::ToastNotification) -> Option<String> {
+    let body = crate::app::actions::needs_attention_body(&toast.context, toast.body.as_deref())?;
+    Some(format!("{}: {}", toast.title, body))
+}
+
 pub(crate) fn toast_notify_kind(delivery: config::ToastDelivery) -> Option<protocol::NotifyKind> {
     match delivery {
         config::ToastDelivery::Terminal => Some(protocol::NotifyKind::Toast),
@@ -25,6 +32,9 @@ pub(crate) fn toast_message_from_state_change(
     suppress_active_tab_notifications: bool,
     prev_state: AgentState,
     new_state: AgentState,
+    message_only: bool,
+    source: Option<&str>,
+    message: Option<&str>,
 ) -> Option<String> {
     state
         .workspaces
@@ -41,13 +51,20 @@ pub(crate) fn toast_message_from_state_change(
                     suppress_active_tab_notifications,
                     prev_state,
                     new_state,
+                    message_only,
                 )?;
                 let workspace_label = ws.display_name_from(&state.terminals, terminal_runtimes);
+                let context =
+                    app::actions::notification_context(ws, &workspace_label, ws_idx, pane_id);
+                let body = app::actions::needs_attention_body(
+                    &context,
+                    app::actions::needs_attention_message(source, message),
+                )?;
                 Some(format!(
                     "{} {}: {}",
                     agent_label,
                     toast_event_text(kind),
-                    app::actions::notification_context(ws, &workspace_label, ws_idx, pane_id)
+                    body
                 ))
             })
         })
@@ -139,6 +156,9 @@ mod tests {
             false,
             AgentState::Working,
             AgentState::Idle,
+            false,
+            None,
+            None,
         );
 
         assert_eq!(

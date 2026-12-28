@@ -469,6 +469,7 @@ impl App {
                 kind: crate::app::state::ToastKind::Finished,
                 title: "opened scrollback".to_string(),
                 context: format!("focused pane {public_pane_id}"),
+                body: None,
                 position: None,
                 target: None,
             });

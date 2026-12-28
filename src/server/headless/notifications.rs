@@ -34,6 +34,9 @@ impl HeadlessServer {
             update.previous_agent_label.as_deref(),
             update.agent_label.as_deref(),
             update.known_agent.or(update.previous_known_agent),
+            update.source.as_deref(),
+            update.message.as_deref(),
+            update.message_only,
         )
     }
 
@@ -46,10 +49,16 @@ impl HeadlessServer {
         previous_agent_label: Option<&str>,
         agent_label: Option<&str>,
         known_agent: Option<crate::detect::Agent>,
+        source: Option<&str>,
+        message: Option<&str>,
+        message_only: bool,
     ) -> bool {
-        let Some(kind) =
-            crate::app::actions::notification_toast_for_state_change(false, previous_state, state)
-        else {
+        let Some(kind) = crate::app::actions::notification_toast_for_state_change(
+            false,
+            previous_state,
+            state,
+            message_only,
+        ) else {
             return false;
         };
         let Some(workspace) = self.app.state.workspaces.get(ws_idx) else {
@@ -71,7 +80,9 @@ impl HeadlessServer {
             crate::app::state::ToastKind::NeedsAttention => (
                 protocol::SemanticNotificationKind::NeedsAttention,
                 "needs attention",
-                Some(protocol::SemanticNotificationSound::Request),
+                // A message-only `blocked → blocked` change reuses the existing
+                // NeedsAttention presentation without repeating the Request sound.
+                (!message_only).then_some(protocol::SemanticNotificationSound::Request),
             ),
             crate::app::state::ToastKind::Finished => (
                 protocol::SemanticNotificationKind::Finished,
@@ -90,6 +101,10 @@ impl HeadlessServer {
             workspace.display_name_from(&self.app.state.terminals, &self.app.terminal_runtimes);
         let context =
             crate::app::actions::notification_context(workspace, &workspace_label, ws_idx, pane_id);
+        let body = crate::app::actions::needs_attention_body(
+            &context,
+            crate::app::actions::needs_attention_message(source, message),
+        );
         let agent = known_agent
             .map(crate::detect::agent_label)
             .map(str::to_owned);
@@ -97,7 +112,7 @@ impl HeadlessServer {
             protocol::SemanticNotification {
                 kind: semantic_kind,
                 title: format!("{agent_label} {event_text}"),
-                body: non_empty_body(&context),
+                body,
                 sound,
                 agent,
                 workspace_id: Some(workspace_id),
@@ -123,7 +138,10 @@ impl HeadlessServer {
         let suppress_active_tab_notifications =
             self.active_tab_suppresses_notifications(is_active_tab);
 
-        if !update.suppress_completion && self.app.state.sound.allows(update.known_agent) {
+        if !update.suppress_completion
+            && !update.message_only
+            && self.app.state.sound.allows(update.known_agent)
+        {
             if let Some(sound) = crate::app::actions::notification_sound_for_state_change(
                 suppress_active_tab_notifications,
                 update.previous_state,
@@ -165,11 +183,18 @@ impl HeadlessServer {
             update.ws_idx,
             update.pane_id,
         );
+        let body = crate::app::actions::needs_attention_body(
+            &context,
+            crate::app::actions::needs_attention_message(
+                update.source.as_deref(),
+                update.message.as_deref(),
+            ),
+        );
         self.send_notify_to_foreground_client(
             toast_notify_kind(self.app.state.toast_config.delivery)
                 .expect("toast forwarding requires a client notification kind"),
             format!("{agent_label} {event_text}"),
-            non_empty_body(&context),
+            body,
         );
     }
 
@@ -187,11 +212,15 @@ impl HeadlessServer {
 
         if should_forward_toast_to_clients(self.app.state.toast_config.delivery) {
             if let Some(toast) = &delivery.client_notification {
+                let body = crate::app::actions::needs_attention_body(
+                    &toast.context,
+                    toast.body.as_deref(),
+                );
                 self.send_notify_to_foreground_client(
                     toast_notify_kind(self.app.state.toast_config.delivery)
                         .expect("toast forwarding requires a client notification kind"),
                     &toast.title,
-                    non_empty_body(&toast.context),
+                    body,
                 );
             }
         }
@@ -414,6 +443,16 @@ impl HeadlessServer {
                     self.active_tab_suppresses_notifications(is_active_tab);
 
                 let next_state = self.pane_effective_state(pane_id_val);
+                let (update_message_only, update_source, update_message) = pane_updates
+                    .iter()
+                    .filter(|update| update.pane_id == pane_id_val)
+                    .fold((false, None, None), |(only, source, msg), update| {
+                        (
+                            only || update.message_only,
+                            source.or(update.source.as_deref()),
+                            msg.or(update.message.as_deref()),
+                        )
+                    });
 
                 if !suppress_completion
                     && self.app.state.toast_config.delay_seconds == 0
@@ -437,11 +476,7 @@ impl HeadlessServer {
                     && should_forward_toast_to_clients(self.app.state.toast_config.delivery)
                 {
                     if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
-                        self.app
-                            .state
-                            .toast
-                            .as_ref()
-                            .map(|toast| format!("{}: {}", toast.title, toast.context))
+                        self.app.state.toast.as_ref().and_then(toast_flat_message)
                     } else {
                         toast_message_from_state_change(
                             &self.app.state,
@@ -450,6 +485,9 @@ impl HeadlessServer {
                             suppress_active_tab_notifications,
                             prev_state,
                             next_state,
+                            update_message_only,
+                            update_source,
+                            update_message,
                         )
                     }
                 } else {
@@ -517,6 +555,16 @@ impl HeadlessServer {
                     self.active_tab_suppresses_notifications(is_active_tab);
 
                 let next_state = self.pane_effective_state(pane_id_val);
+                let (update_message_only, update_source, update_message) = pane_updates
+                    .iter()
+                    .filter(|update| update.pane_id == pane_id_val)
+                    .fold((false, None, None), |(only, source, msg), update| {
+                        (
+                            only || update.message_only,
+                            source.or(update.source.as_deref()),
+                            msg.or(update.message.as_deref()),
+                        )
+                    });
 
                 if !suppress_completion
                     && self.app.state.toast_config.delay_seconds == 0
@@ -540,11 +588,7 @@ impl HeadlessServer {
                     && should_forward_toast_to_clients(self.app.state.toast_config.delivery)
                 {
                     if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
-                        self.app
-                            .state
-                            .toast
-                            .as_ref()
-                            .map(|toast| format!("{}: {}", toast.title, toast.context))
+                        self.app.state.toast.as_ref().and_then(toast_flat_message)
                     } else {
                         toast_message_from_state_change(
                             &self.app.state,
@@ -553,6 +597,9 @@ impl HeadlessServer {
                             suppress_active_tab_notifications,
                             prev_state,
                             next_state,
+                            update_message_only,
+                            update_source,
+                            update_message,
                         )
                     }
                 } else {
@@ -595,11 +642,7 @@ impl HeadlessServer {
                 let toast_msg =
                     if should_forward_toast_to_clients(self.app.state.toast_config.delivery) {
                         if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
-                            self.app
-                                .state
-                                .toast
-                                .as_ref()
-                                .map(|toast| format!("{}: {}", toast.title, toast.context))
+                            self.app.state.toast.as_ref().and_then(toast_flat_message)
                         } else {
                             Some(format!(
                                 "v{version} available: {}",

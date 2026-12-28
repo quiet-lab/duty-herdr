@@ -61,7 +61,8 @@ use crate::server::clients::{
 };
 use crate::server::keybindings::{app_keybindings, apply_keybindings};
 use crate::server::notifications::{
-    should_forward_toast_to_clients, toast_message_from_state_change, toast_notify_kind,
+    should_forward_toast_to_clients, toast_flat_message, toast_message_from_state_change,
+    toast_notify_kind,
 };
 use crate::server::pane_input::{
     apply_client_pane_input_events, apply_client_popup_input_events,
@@ -120,10 +121,6 @@ fn notification_show_result(
         result: api::schema::ResponseResult::NotificationShow { shown, reason },
     })
     .unwrap_or_else(|_| "{}".to_string())
-}
-
-fn non_empty_body(value: &str) -> Option<String> {
-    (!value.is_empty()).then(|| value.to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -2998,10 +2995,12 @@ impl HeadlessServer {
         // bypasses drain_internal_events_with_forwarding. Headless mode disables
         // local sound playback, so sound notifications need to be forwarded here.
         let toast_before = self.app.state.toast.clone();
+        #[allow(clippy::type_complexity)]
         let pane_states_before: Vec<(
             usize,
             crate::layout::PaneId,
             crate::detect::AgentState,
+            Option<String>,
             Option<String>,
         )> = {
             let terminals = &self.app.state.terminals;
@@ -3019,6 +3018,7 @@ impl HeadlessServer {
                                     pane_id,
                                     terminal.state,
                                     terminal.effective_agent_label().map(str::to_string),
+                                    terminal.effective_hook_message(),
                                 )
                             })
                         })
@@ -3142,7 +3142,10 @@ impl HeadlessServer {
                     toast_notify_kind(self.app.state.toast_config.delivery)
                         .expect("toast forwarding requires a client notification kind"),
                     &toast.title,
-                    non_empty_body(&toast.context),
+                    crate::app::actions::needs_attention_body(
+                        &toast.context,
+                        toast.body.as_deref(),
+                    ),
                 );
                 true
             } else {
@@ -3155,7 +3158,7 @@ impl HeadlessServer {
         // Forward notifications for effective pane state changes that occurred
         // during the API request. Hook authority is already folded into
         // pane.state, so raw hook transitions must not produce separate sounds.
-        for (ws_idx, pane_id, prev_state, prev_agent_label) in &pane_states_before {
+        for (ws_idx, pane_id, prev_state, prev_agent_label, prev_message) in &pane_states_before {
             let pane_after = self
                 .app
                 .state
@@ -3173,7 +3176,13 @@ impl HeadlessServer {
             };
 
             let new_state = terminal_after.state;
-            if new_state == *prev_state
+            let new_message = terminal_after.effective_hook_message();
+            let new_source = terminal_after.effective_hook_source();
+            let message_only = new_source.as_deref() == Some("herdr:pi")
+                && *prev_state == crate::detect::AgentState::Blocked
+                && new_state == crate::detect::AgentState::Blocked
+                && prev_message != &new_message;
+            if (new_state == *prev_state && !message_only)
                 || (new_state == crate::detect::AgentState::Idle
                     && terminal_after.last_agent_completion_seq.is_none())
             {
@@ -3203,6 +3212,9 @@ impl HeadlessServer {
                 prev_agent_label.as_deref(),
                 agent_label.as_deref(),
                 agent,
+                new_source.as_deref(),
+                new_message.as_deref(),
+                message_only,
             );
 
             if !forwarded_toast_from_state
@@ -3213,6 +3225,7 @@ impl HeadlessServer {
                     suppress_active_tab_notifications,
                     *prev_state,
                     new_state,
+                    message_only,
                 ) {
                     if let Some(agent_label) = self
                         .app
@@ -3236,11 +3249,18 @@ impl HeadlessServer {
                             *ws_idx,
                             *pane_id,
                         );
+                        let body = crate::app::actions::needs_attention_body(
+                            &context,
+                            crate::app::actions::needs_attention_message(
+                                new_source.as_deref(),
+                                new_message.as_deref(),
+                            ),
+                        );
                         self.send_notify_to_foreground_client(
                             toast_notify_kind(self.app.state.toast_config.delivery)
                                 .expect("toast forwarding requires a client notification kind"),
                             format!("{agent_label} {event_text}"),
-                            non_empty_body(&context),
+                            body,
                         );
                     }
                 }

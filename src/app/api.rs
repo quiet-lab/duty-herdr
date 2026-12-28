@@ -1411,6 +1411,7 @@ impl App {
                         kind: ToastKind::UpdateInstalled,
                         title,
                         context: body.unwrap_or_default(),
+                        body: None,
                         position: params.position,
                         target: None,
                     });
@@ -2650,6 +2651,7 @@ mod tests {
             kind: ToastKind::Finished,
             title: "codex finished".into(),
             context: "__herdr_original__ · 1".into(),
+            body: None,
             position: None,
             target: Some(crate::app::state::ToastTarget {
                 workspace_id,

@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=pi
-// HERDR_INTEGRATION_VERSION=9
+// HERDR_INTEGRATION_VERSION=10
 // @ts-nocheck
 
 import net from "node:net";
@@ -234,6 +234,12 @@ export default function (pi) {
     }
     rootSession = true;
     updateSessionRef(ctx);
+    // Ask the ask-user package to restore any still-pending question before the
+    // first state publication so a reload never loses the blocked state.
+    pi.events.emit("herdr:blocked:restore", {
+      workspace: process.env.HERDR_WORKSPACE_ID,
+      cwd: ctx?.cwd,
+    });
     await reportSession(event?.reason);
     // A reload can replace this extension mid-run without emitting another agent_start.
     agentActive = ctx?.isIdle?.() === false;

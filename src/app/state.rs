@@ -831,6 +831,10 @@ pub struct ToastNotification {
     pub kind: ToastKind,
     pub title: String,
     pub context: String,
+    /// Full message body for NeedsAttention notifications (for `herdr:pi` the
+    /// complete question text with line breaks preserved). Other kinds leave it
+    /// `None` and keep using `context` as the displayed body.
+    pub body: Option<String>,
     pub position: Option<crate::config::ToastHerdrPosition>,
     pub target: Option<ToastTarget>,
 }
@@ -843,6 +847,8 @@ pub struct PendingAgentNotification {
     pub known_agent: Option<crate::detect::Agent>,
     pub kind: ToastKind,
     pub state: AgentState,
+    pub message: Option<String>,
+    pub sound: Option<crate::sound::Sound>,
     pub deadline: std::time::Instant,
 }
 

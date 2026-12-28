@@ -78,8 +78,21 @@ pub fn notification_toast_for_state_change(
     suppress_active_tab_notifications: bool,
     prev_state: AgentState,
     new_state: AgentState,
+    message_only: bool,
 ) -> Option<ToastKind> {
-    if suppress_active_tab_notifications || new_state == prev_state {
+    if suppress_active_tab_notifications {
+        return None;
+    }
+
+    // A `blocked → blocked` transition with only a changed `herdr:pi` message
+    // still creates a NeedsAttention event without an intermediate non-blocked
+    // state; the sound decision is handled separately and stays silent.
+    if message_only {
+        return (prev_state == AgentState::Blocked && new_state == AgentState::Blocked)
+            .then_some(ToastKind::NeedsAttention);
+    }
+
+    if new_state == prev_state {
         return None;
     }
 
@@ -100,6 +113,7 @@ fn notification_toast_for_effective_state_change(
         suppress_active_tab_notifications,
         change.previous_state,
         change.state,
+        change.message_only,
     )
 }
 
@@ -107,10 +121,7 @@ pub fn notification_toast_for_pane_state_update(
     suppress_active_tab_notifications: bool,
     update: &PaneStateUpdate,
 ) -> Option<ToastKind> {
-    if update.suppress_completion
-        || suppress_active_tab_notifications
-        || update.state == update.previous_state
-    {
+    if update.suppress_completion || suppress_active_tab_notifications {
         return None;
     }
 
@@ -118,6 +129,7 @@ pub fn notification_toast_for_pane_state_update(
         suppress_active_tab_notifications,
         update.previous_state,
         update.state,
+        update.message_only,
     )
 }
 
@@ -130,19 +142,6 @@ fn toast_event_text(kind: ToastKind) -> &'static str {
         ToastKind::NeedsAttention => "needs attention",
         ToastKind::Finished => "finished",
         ToastKind::UpdateInstalled => "updated",
-    }
-}
-
-fn sound_for_toast_kind(
-    kind: ToastKind,
-    suppress_active_tab_notifications: bool,
-) -> Option<crate::sound::Sound> {
-    match kind {
-        ToastKind::NeedsAttention => Some(crate::sound::Sound::Request),
-        ToastKind::Finished if !suppress_active_tab_notifications => {
-            Some(crate::sound::Sound::Done)
-        }
-        ToastKind::Finished | ToastKind::UpdateInstalled => None,
     }
 }
 
@@ -163,6 +162,51 @@ pub fn notification_context(
     context
 }
 
+/// Normalizes an internal NeedsAttention message body: CRLF and lone CR become
+/// LF and control characters other than LF are removed. Line breaks are kept
+/// and the text is never truncated (the 240 limit applies only to the public
+/// `notification.show` path).
+pub fn normalize_internal_notification_body(message: &str) -> String {
+    let mut normalized = String::with_capacity(message.len());
+    let mut chars = message.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                normalized.push('\n');
+            }
+            '\n' => normalized.push('\n'),
+            ch if ch.is_control() => {}
+            ch => normalized.push(ch),
+        }
+    }
+    normalized
+}
+
+/// Combines the workspace/tab/pane context with the full NeedsAttention message
+/// into a single body, preserving line breaks.
+pub fn needs_attention_body(context: &str, message: Option<&str>) -> Option<String> {
+    match message.map(normalize_internal_notification_body) {
+        Some(message) if !message.is_empty() => Some(format!("{context}\n{message}")),
+        _ => (!context.is_empty()).then(|| context.to_owned()),
+    }
+}
+
+/// The message allowed into a NeedsAttention body. Only the `herdr:pi` source
+/// extends the body with its full message; other sources keep the previous
+/// context-only body so their notifications stay unchanged.
+pub fn needs_attention_message<'a>(
+    source: Option<&str>,
+    message: Option<&'a str>,
+) -> Option<&'a str> {
+    match source {
+        Some("herdr:pi") => message,
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneStateUpdate {
     pub pane_id: PaneId,
@@ -172,11 +216,14 @@ pub struct PaneStateUpdate {
     pub previous_state: AgentState,
     pub previous_seen: bool,
     pub previous_presentation: crate::terminal::EffectivePresentation,
+    pub source: Option<String>,
     pub agent_label: Option<String>,
     pub known_agent: Option<Agent>,
     pub state: AgentState,
     pub seen: bool,
     pub presentation: crate::terminal::EffectivePresentation,
+    pub message: Option<String>,
+    pub message_only: bool,
     pub agent_name_changed: bool,
     pub agent_released: bool,
     pub agent_release_status: Option<crate::api::schema::AgentStatus>,
@@ -355,11 +402,14 @@ impl AppState {
                     previous_state: change.previous_state,
                     previous_seen,
                     previous_presentation: change.previous_presentation.clone(),
+                    source: change.source.clone(),
                     agent_label: change.agent_label.clone(),
                     known_agent: change.known_agent,
                     state: change.state,
                     seen,
                     presentation: change.presentation.clone(),
+                    message: change.message.clone(),
+                    message_only: change.message_only,
                     agent_name_changed: false,
                     agent_released: false,
                     agent_release_status: None,
@@ -1458,6 +1508,7 @@ impl AppState {
                         kind: ToastKind::UpdateInstalled,
                         title: format!("v{version} available"),
                         context: crate::update::update_install_instruction(&install_command),
+                        body: None,
                         position: None,
                         target: None,
                     });
@@ -1490,6 +1541,7 @@ impl AppState {
                         kind: ToastKind::UpdateInstalled,
                         title: "Agent detection rules updated".to_string(),
                         context: agent_list,
+                        body: None,
                         position: None,
                         target: None,
                     });
@@ -1858,6 +1910,7 @@ impl AppState {
             previous_state: change.previous_state,
             previous_seen,
             previous_presentation: change.previous_presentation.clone(),
+            source: change.source.clone(),
             agent_label: if agent_released {
                 change.previous_agent_label.clone()
             } else {
@@ -1871,6 +1924,8 @@ impl AppState {
             state: change.state,
             seen,
             presentation: change.presentation.clone(),
+            message: change.message.clone(),
+            message_only: change.message_only,
             agent_name_changed,
             agent_released,
             agent_release_status: agent_released.then(|| pane_agent_status(change.state, seen)),
@@ -1981,6 +2036,10 @@ impl AppState {
             Some(crate::sound::Sound::Done) | None => ToastKind::Finished,
         });
         let workspace_id = self.workspaces[ws_idx].id.clone();
+        // Only `herdr:pi` attaches the full message to the NeedsAttention body;
+        // other sources keep the legacy context-only body.
+        let message = needs_attention_message(change.source.as_deref(), change.message.as_deref())
+            .map(str::to_owned);
 
         if self.toast_config.delay_seconds == 0 {
             return self.agent_notification_delivery(
@@ -1991,6 +2050,8 @@ impl AppState {
                 known_agent,
                 kind,
                 change.state,
+                message,
+                sound,
             );
         }
 
@@ -2003,6 +2064,8 @@ impl AppState {
                 known_agent,
                 kind,
                 state: change.state,
+                message,
+                sound,
                 deadline: {
                     let now = std::time::Instant::now();
                     let delay_seconds = self
@@ -2026,6 +2089,8 @@ impl AppState {
         known_agent: Option<Agent>,
         kind: ToastKind,
         expected_state: AgentState,
+        message: Option<String>,
+        sound: Option<crate::sound::Sound>,
     ) -> Option<AgentNotificationDelivery> {
         let terminal_state = self
             .workspaces
@@ -2045,13 +2110,18 @@ impl AppState {
         let is_active_tab = self.pane_is_in_active_tab(ws_idx, pane_id);
         let suppress_active_tab_notifications =
             active_tab_suppresses_notifications(is_active_tab, self.outer_terminal_focus);
-        let sound = sound_for_toast_kind(kind, suppress_active_tab_notifications)
-            .filter(|_| self.sound.allows(known_agent));
+        // The sound decision was made in `record_or_deliver_agent_notification`
+        // (message-only transitions keep `None`); only the policy filter applies here.
+        let sound = sound.filter(|_| self.sound.allows(known_agent));
         let build_toast = || {
             let workspace_label =
                 self.workspaces[ws_idx].display_name_from_terminals(&self.terminals);
             let context =
                 notification_context(&self.workspaces[ws_idx], &workspace_label, ws_idx, pane_id);
+            let body = match kind {
+                ToastKind::NeedsAttention => message.clone(),
+                _ => None,
+            };
             ToastNotification {
                 kind,
                 title: format!(
@@ -2060,6 +2130,7 @@ impl AppState {
                     toast_event_text(kind)
                 ),
                 context,
+                body,
                 position: None,
                 target: Some(ToastTarget {
                     workspace_id: workspace_id.clone(),
@@ -2134,6 +2205,8 @@ impl AppState {
                 pending.known_agent,
                 pending.kind,
                 pending.state,
+                pending.message,
+                pending.sound,
             ) else {
                 continue;
             };
@@ -5079,5 +5152,174 @@ mod tests {
         assert_eq!(state.activate_pane_in_workspace(9, second_split), None);
         assert_eq!(state.workspaces[1].active_tab, 0);
         state.assert_invariants_for_test();
+    }
+
+    fn anchor_pi(state: &mut AppState, pane_id: PaneId) {
+        state.handle_app_event(AppEvent::AgentProcessDetected {
+            pane_id,
+            agent: Agent::Pi,
+            observed_at: std::time::Instant::now(),
+        });
+        let terminal_id = state
+            .workspaces
+            .iter()
+            .find_map(|ws| ws.pane_state(pane_id))
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:pi".into(),
+                agent: "pi".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("pi-session").unwrap(),
+            });
+    }
+
+    fn report_pi_blocked(state: &mut AppState, pane_id: PaneId, message: &str, seq: u64) {
+        state.handle_app_event(AppEvent::HookStateReported {
+            pane_id,
+            source: "herdr:pi".into(),
+            agent_label: "pi".into(),
+            state: AgentState::Blocked,
+            message: Some(message.into()),
+            seq: Some(seq),
+            session_ref: Some(crate::agent_resume::AgentSessionRef::id("pi-session").unwrap()),
+        });
+    }
+
+    #[test]
+    fn pi_blocked_message_change_replaces_toast_with_full_message() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        state.toast_config.delay_seconds = 0;
+        let bg_pane_id = *state.workspaces[1].panes.keys().next().unwrap();
+
+        anchor_pi(&mut state, bg_pane_id);
+        report_pi_blocked(&mut state, bg_pane_id, "question A\nline two", 1);
+
+        let toast = state.toast.as_ref().unwrap();
+        assert_eq!(toast.kind, ToastKind::NeedsAttention);
+        assert_eq!(toast.title, "pi needs attention");
+        assert_eq!(toast.body.as_deref(), Some("question A\nline two"));
+
+        report_pi_blocked(&mut state, bg_pane_id, "question B", 2);
+
+        let toast = state.toast.as_ref().unwrap();
+        assert_eq!(toast.kind, ToastKind::NeedsAttention);
+        assert_eq!(toast.body.as_deref(), Some("question B"));
+    }
+
+    #[test]
+    fn pi_blocked_repeated_message_does_not_replace_toast() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        state.toast_config.delay_seconds = 0;
+        let bg_pane_id = *state.workspaces[1].panes.keys().next().unwrap();
+
+        anchor_pi(&mut state, bg_pane_id);
+        report_pi_blocked(&mut state, bg_pane_id, "question A", 1);
+        let first_toast = state.toast.clone().unwrap();
+        assert_eq!(first_toast.body.as_deref(), Some("question A"));
+
+        report_pi_blocked(&mut state, bg_pane_id, "question A", 2);
+
+        assert_eq!(state.toast.as_ref(), Some(&first_toast));
+    }
+
+    #[test]
+    fn pi_blocked_message_change_is_silent_but_first_block_requests_sound() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        state.toast_config.delay_seconds = 1;
+        state.sound.enabled = true;
+        let bg_pane_id = *state.workspaces[1].panes.keys().next().unwrap();
+
+        anchor_pi(&mut state, bg_pane_id);
+        report_pi_blocked(&mut state, bg_pane_id, "question A", 1);
+
+        let deadline = state.next_pending_agent_notification_deadline().unwrap();
+        let deliveries = state.drain_due_agent_notifications(deadline);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].sound, Some(crate::sound::Sound::Request));
+        assert_eq!(
+            deliveries[0].toast.as_ref().unwrap().body.as_deref(),
+            Some("question A")
+        );
+
+        report_pi_blocked(&mut state, bg_pane_id, "question B", 2);
+
+        let deadline = state.next_pending_agent_notification_deadline().unwrap();
+        let deliveries = state.drain_due_agent_notifications(deadline);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].sound, None);
+        assert_eq!(
+            deliveries[0].toast.as_ref().unwrap().body.as_deref(),
+            Some("question B")
+        );
+    }
+
+    #[test]
+    fn non_pi_source_blocked_keeps_context_only_body() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        state.toast_config.delay_seconds = 0;
+        let pane_id = *state.workspaces[1].panes.keys().next().unwrap();
+
+        state.handle_app_event(AppEvent::AgentProcessDetected {
+            pane_id,
+            agent: Agent::Codex,
+            observed_at: std::time::Instant::now(),
+        });
+        state.handle_app_event(AppEvent::HookStateReported {
+            pane_id,
+            source: "custom:codex".into(),
+            agent_label: "codex".into(),
+            state: AgentState::Blocked,
+            message: Some("internal details".into()),
+            seq: Some(1),
+            session_ref: None,
+        });
+
+        let toast = state.toast.unwrap();
+        assert_eq!(toast.kind, ToastKind::NeedsAttention);
+        assert_eq!(toast.body, None);
+        assert_eq!(toast.context, "background · 2");
+    }
+
+    #[test]
+    fn pi_blocked_long_multiline_body_is_not_truncated() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        state.toast_config.delay_seconds = 0;
+        let bg_pane_id = *state.workspaces[1].panes.keys().next().unwrap();
+
+        let mut question = String::new();
+        for i in 0..12 {
+            question.push_str(&format!("line {i} padded context text\n"));
+        }
+        let answer_command =
+            "answer: herdr agent prompt w6:p1 'answer --question-id q-42 --option 1'";
+        question.push_str(answer_command);
+        assert!(question.len() > 240, "question must exceed 240 chars");
+
+        anchor_pi(&mut state, bg_pane_id);
+        report_pi_blocked(&mut state, bg_pane_id, &question, 1);
+
+        let toast = state.toast.unwrap();
+        assert_eq!(toast.kind, ToastKind::NeedsAttention);
+        let body = toast.body.expect("needs attention body");
+        assert_eq!(body, question);
+        assert!(
+            body.contains("answer --question-id q-42"),
+            "answer command must stay in the data: {body:?}"
+        );
     }
 }

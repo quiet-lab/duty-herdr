@@ -104,6 +104,53 @@ pub(super) fn render_mobile_notification_banner(
     )
 }
 
+fn wrap_notification_lines(body: &str, width: usize) -> Vec<String> {
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+
+    for segment in body.split('\n') {
+        for word in segment.split(' ') {
+            let word_width = unicode_width::UnicodeWidthStr::width(word);
+            if current_width > 0 && current_width + 1 + word_width > width {
+                lines.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            if word_width > width {
+                // Hard-break a single token wider than the whole line.
+                let mut piece = String::new();
+                let mut piece_width = 0usize;
+                for ch in word.chars() {
+                    let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if piece_width > 0 && piece_width + ch_width > width {
+                        lines.push(std::mem::take(&mut piece));
+                        piece_width = 0;
+                    }
+                    piece.push(ch);
+                    piece_width += ch_width;
+                }
+                if !piece.is_empty() {
+                    lines.push(std::mem::take(&mut piece));
+                }
+                continue;
+            }
+            if current_width > 0 {
+                current.push(' ');
+                current_width += 1;
+            }
+            current.push_str(word);
+            current_width += word_width;
+        }
+        lines.push(std::mem::take(&mut current));
+        current_width = 0;
+    }
+
+    lines
+}
+
 pub(super) fn render_notification_card(
     buffer: &mut Buffer,
     area: Rect,
@@ -117,13 +164,31 @@ pub(super) fn render_notification_card(
     if area.is_empty() {
         return Rect::default();
     }
-    let content_width = unicode_width::UnicodeWidthStr::width(title)
-        .max(unicode_width::UnicodeWidthStr::width(body))
-        .saturating_add(6);
-    let width = u16::try_from(content_width)
+
+    // Two border columns plus two body-padding columns are not available for
+    // text; the rest is the wrapping width.
+    let text_width = usize::from(area.width.saturating_sub(4).max(1));
+    let body_lines = wrap_notification_lines(body, text_width);
+    let body_line_count = body_lines.len();
+
+    let content_width = body_lines
+        .iter()
+        .map(|line| unicode_width::UnicodeWidthStr::width(line.as_str()))
+        .fold(unicode_width::UnicodeWidthStr::width(title), usize::max)
+        .max(1);
+    let width = u16::try_from(content_width.saturating_add(4))
         .unwrap_or(u16::MAX)
         .min(area.width);
-    let height: u16 = if body.is_empty() { 3 } else { 4 }.min(area.height);
+
+    // Borders (2 rows) + title (1 row) leave the rest for the body.
+    let max_body_lines = usize::from(area.height.saturating_sub(3));
+    let height = if body_line_count == 0 {
+        3
+    } else {
+        3 + body_line_count.min(max_body_lines)
+    }
+    .min(usize::from(area.height)) as u16;
+
     let x = match position {
         crate::config::ToastHerdrPosition::TopLeft
         | crate::config::ToastHerdrPosition::BottomLeft => area.x,
@@ -159,21 +224,43 @@ pub(super) fn render_notification_card(
         ),
     ]))
     .render(Rect::new(inner.x, inner.y, inner.width, 1), buffer);
-    if !body.is_empty() && inner.height > 1 {
-        Paragraph::new(Line::from(Span::styled(
-            body,
-            Style::default().fg(palette.overlay0),
-        )))
-        .render(
-            Rect::new(
-                inner.x.saturating_add(2),
-                inner.y + 1,
-                inner.width.saturating_sub(2),
-                1,
-            ),
+
+    if body_line_count == 0 || inner.height <= 1 {
+        return rect;
+    }
+
+    let body_x = inner.x.saturating_add(2);
+    let body_width = inner.width.saturating_sub(2);
+    let body_rows = usize::from(inner.height.saturating_sub(1));
+    let visible = body_line_count.min(body_rows);
+    let body_style = Style::default().fg(palette.overlay0);
+    for (row, line) in body_lines.iter().take(visible).enumerate() {
+        super::render::put_text(
             buffer,
+            body_x,
+            inner.y + 1 + row as u16,
+            body_width,
+            line,
+            body_style,
         );
     }
+
+    // An explicit overflow marker replaces the last visible row instead of
+    // silently clipping the remaining lines.
+    if body_line_count > visible {
+        // The marker replaces one visible row, so that row is hidden too.
+        let remaining = body_line_count - visible + 1;
+        let marker = format!("… {remaining} more");
+        super::render::put_text(
+            buffer,
+            body_x,
+            inner.y + 1 + visible as u16 - 1,
+            body_width,
+            &marker,
+            body_style,
+        );
+    }
+
     rect
 }
 
@@ -252,6 +339,145 @@ mod tests {
         assert!(buffer.content[18 * 44..19 * 44]
             .iter()
             .all(|cell| cell.symbol() != "X"));
+    }
+
+    fn card_text(buffer: &Buffer) -> String {
+        buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn multiline_notification_body_grows_with_content_and_preserves_lines() {
+        let palette = crate::app::client_palette_from_config(&Config::default());
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        let body = "first line\nsecond line\nthird line";
+        let rect = render_notification_card(
+            &mut buffer,
+            area,
+            "pi needs attention",
+            body,
+            crate::config::ToastHerdrPosition::TopRight,
+            0,
+            palette.red,
+            &palette,
+        );
+        // Borders + title + three body lines.
+        assert_eq!(rect.height, 6);
+        let text = card_text(&buffer);
+        assert!(text.contains("first line"));
+        assert!(text.contains("second line"));
+        assert!(text.contains("third line"));
+        assert!(rect.right() <= area.right());
+        assert!(rect.bottom() <= area.bottom());
+    }
+
+    #[test]
+    fn notification_body_wraps_long_line_by_available_width() {
+        let palette = crate::app::client_palette_from_config(&Config::default());
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen";
+        let rect = render_notification_card(
+            &mut buffer,
+            area,
+            "pi needs attention",
+            long,
+            crate::config::ToastHerdrPosition::TopLeft,
+            0,
+            palette.red,
+            &palette,
+        );
+        // The long line must wrap to more than one body row.
+        assert!(
+            rect.height > 4,
+            "long line should wrap, got {}",
+            rect.height
+        );
+        let text = card_text(&buffer);
+        assert!(text.contains("one"));
+        assert!(text.contains("twelve"));
+    }
+
+    #[test]
+    fn notification_body_overflow_shows_explicit_marker_within_area() {
+        let palette = crate::app::client_palette_from_config(&Config::default());
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buffer = Buffer::empty(area);
+        let body = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8";
+        let rect = render_notification_card(
+            &mut buffer,
+            area,
+            "pi needs attention",
+            body,
+            crate::config::ToastHerdrPosition::BottomRight,
+            0,
+            palette.red,
+            &palette,
+        );
+        assert!(rect.right() <= area.right());
+        assert!(rect.bottom() <= area.bottom());
+        assert!(rect.top() >= area.top());
+        assert!(rect.left() >= area.left());
+        let text = card_text(&buffer);
+        assert!(
+            text.contains("more"),
+            "overflow marker expected in {text:?}"
+        );
+        assert!(
+            !text.contains("l8"),
+            "overflowing line must not be rendered"
+        );
+    }
+
+    #[test]
+    fn notification_body_overflow_reports_exact_hidden_line_count() {
+        let palette = crate::app::client_palette_from_config(&Config::default());
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buffer = Buffer::empty(area);
+        // Eight body lines fit into seven rows, but the marker replaces the
+        // seventh visible row, leaving two hidden lines.
+        let body = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8";
+        let rect = render_notification_card(
+            &mut buffer,
+            area,
+            "pi needs attention",
+            body,
+            crate::config::ToastHerdrPosition::BottomRight,
+            0,
+            palette.red,
+            &palette,
+        );
+        assert!(rect.right() <= area.right());
+        assert!(rect.bottom() <= area.bottom());
+        let text = card_text(&buffer);
+        assert!(
+            text.contains("2 more"),
+            "expected exact overflow count in {text:?}"
+        );
+        assert!(!text.contains("1 more"));
+    }
+
+    #[test]
+    fn notification_card_without_body_keeps_compact_height() {
+        let palette = crate::app::client_palette_from_config(&Config::default());
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        let rect = render_notification_card(
+            &mut buffer,
+            area,
+            "pi needs attention",
+            "",
+            crate::config::ToastHerdrPosition::TopRight,
+            0,
+            palette.red,
+            &palette,
+        );
+        // Borders (2 rows) + title (1 row), no body line.
+        assert_eq!(rect.height, 3);
     }
 
     #[test]

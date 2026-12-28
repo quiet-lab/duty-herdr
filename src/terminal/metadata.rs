@@ -176,6 +176,7 @@ impl TerminalState {
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
+        let previous_message = self.effective_hook_message();
         let has_set_fields = report.title.is_some()
             || report.display_agent.is_some()
             || !report.state_labels.is_empty();
@@ -279,6 +280,7 @@ impl TerminalState {
             previous_known_agent,
             previous_state,
             previous_presentation,
+            previous_message,
             now,
         );
 
@@ -456,6 +458,7 @@ impl TerminalState {
         let previous_state = self.state;
         let previous_presentation =
             self.effective_presentation_for_state_at_ignoring_ttl(previous_state, now);
+        let previous_message = self.effective_hook_message();
         for source in expired_sources {
             if let Some(metadata) = self.agent_metadata.get_mut(&source) {
                 metadata.expiry_event_pending = false;
@@ -469,6 +472,7 @@ impl TerminalState {
                 previous_known_agent,
                 previous_state,
                 previous_presentation,
+                previous_message,
                 now,
             ),
             session_ref_changed: false,

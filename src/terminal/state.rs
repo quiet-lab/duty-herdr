@@ -90,10 +90,16 @@ pub struct EffectiveStateChange {
     pub previous_known_agent: Option<Agent>,
     pub previous_state: AgentState,
     pub previous_presentation: EffectivePresentation,
+    pub previous_message: Option<String>,
+    pub source: Option<String>,
     pub agent_label: Option<String>,
     pub known_agent: Option<Agent>,
     pub state: AgentState,
     pub presentation: EffectivePresentation,
+    pub message: Option<String>,
+    /// True only for a `blocked → blocked` transition whose `HookAuthority.message`
+    /// changed while every other part of the effective state stayed the same.
+    pub message_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -444,6 +450,7 @@ impl TerminalState {
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
+        let previous_message = self.effective_hook_message();
         let previous_session = self.current_session_identity_for_persistence();
         if let Some(status) = status {
             if !self.program_status_active() {
@@ -468,6 +475,7 @@ impl TerminalState {
                 previous_known_agent,
                 previous_state,
                 previous_presentation,
+                previous_message,
                 now,
             ),
             session_ref_changed: previous_session
@@ -542,6 +550,7 @@ impl TerminalState {
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
+        let previous_message = self.effective_hook_message();
         let previous_detected_agent = self.detected_agent;
         let previous_session = self.current_session_identity_for_persistence();
         let program_exited = process_exited && self.program_status_active();
@@ -575,6 +584,7 @@ impl TerminalState {
                     previous_known_agent,
                     previous_state,
                     previous_presentation,
+                    previous_message,
                     now,
                 ),
                 session_ref_changed: previous_session
@@ -594,6 +604,7 @@ impl TerminalState {
                     previous_known_agent,
                     previous_state,
                     previous_presentation,
+                    previous_message,
                     now,
                 ),
                 session_ref_changed: previous_session
@@ -820,6 +831,7 @@ impl TerminalState {
             previous_known_agent,
             previous_state,
             previous_presentation,
+            previous_message,
             now,
         );
         if fallback_state == AgentState::Working && self.state == AgentState::Working {
@@ -949,6 +961,7 @@ impl TerminalState {
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
+        let previous_message = self.effective_hook_message();
         let previous_session = self.current_session_identity_for_persistence();
         self.reconcile_agent_name_owner(&agent_label, session_ref.as_ref());
         if foreground_takeover_allowed {
@@ -982,6 +995,7 @@ impl TerminalState {
             previous_known_agent,
             previous_state,
             previous_presentation,
+            previous_message,
             now,
         );
         if state == AgentState::Working && self.state == AgentState::Working {
@@ -1739,6 +1753,7 @@ impl TerminalState {
             let now = Instant::now();
             let previous_presentation =
                 self.effective_presentation_for_state_at(previous_state, now);
+            let previous_message = self.effective_hook_message();
             let previous_session = self.current_session_identity_for_persistence();
             let suppressed = self
                 .suppressed_full_lifecycle_hook_reports
@@ -1774,6 +1789,7 @@ impl TerminalState {
                         previous_known_agent,
                         previous_state,
                         previous_presentation,
+                        previous_message,
                         now,
                     ),
                     session_ref_changed: previous_session != current_session,
@@ -1844,6 +1860,7 @@ impl TerminalState {
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
+        let previous_message = self.effective_hook_message();
         let previous_session = self.current_session_identity_for_persistence();
         if session_replacement_allowed || foreground_takeover_allowed {
             self.forget_stale_full_lifecycle_hook_session(&source, &agent_label, &session_ref);
@@ -1882,6 +1899,7 @@ impl TerminalState {
                 previous_known_agent,
                 previous_state,
                 previous_presentation,
+                previous_message,
                 now,
             ),
             session_ref_changed: previous_session != current_session,
@@ -1981,6 +1999,7 @@ impl TerminalState {
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
+        let previous_message = self.effective_hook_message();
         let previous_session = self.current_session_identity_for_persistence();
         self.suppress_current_full_lifecycle_hook_authority(
             FullLifecycleHookSuppressionReason::HookClear,
@@ -1995,6 +2014,7 @@ impl TerminalState {
                 previous_known_agent,
                 previous_state,
                 previous_presentation,
+                previous_message,
                 now,
             ),
             session_ref_changed: previous_session.is_some(),
@@ -2036,6 +2056,7 @@ impl TerminalState {
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
+        let previous_message = self.effective_hook_message();
         let previous_session = self.current_session_identity_for_persistence();
         self.suppress_full_lifecycle_hook_report(
             source,
@@ -2061,6 +2082,7 @@ impl TerminalState {
                 previous_known_agent,
                 previous_state,
                 previous_presentation,
+                previous_message,
                 now,
             ),
             session_ref_changed: previous_session != current_session,
@@ -2097,6 +2119,7 @@ impl TerminalState {
         let previous_known_agent = self.effective_known_agent();
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
+        let previous_message = self.effective_hook_message();
         let previous_session = self.current_session_identity_for_persistence();
         if self
             .program_status_observed_at
@@ -2115,6 +2138,7 @@ impl TerminalState {
                 previous_known_agent,
                 previous_state,
                 previous_presentation,
+                previous_message,
                 now,
             ),
             session_ref_changed: previous_session != current_session,
@@ -2240,6 +2264,22 @@ impl TerminalState {
             })
     }
 
+    fn effective_hook_authority(&self) -> Option<&HookAuthority> {
+        self.hook_authority
+            .as_ref()
+            .filter(|authority| self.hook_authority_is_effective(authority))
+    }
+
+    pub(crate) fn effective_hook_message(&self) -> Option<String> {
+        self.effective_hook_authority()
+            .and_then(|authority| authority.message.clone())
+    }
+
+    pub(crate) fn effective_hook_source(&self) -> Option<String> {
+        self.effective_hook_authority()
+            .map(|authority| authority.source.clone())
+    }
+
     pub fn effective_agent_label(&self) -> Option<&str> {
         if let Some(status) = self.program_status {
             return status
@@ -2274,15 +2314,21 @@ impl TerminalState {
         let known_agent = self.effective_known_agent();
         let state = self.state;
         let presentation = self.effective_presentation_for_state_at(state, now);
+        let source = self.effective_hook_source();
+        let message = self.effective_hook_message();
         EffectiveStateChange {
             previous_agent_label: agent_label.clone(),
             previous_known_agent: known_agent,
             previous_state: state,
             previous_presentation: presentation.clone(),
+            previous_message: message.clone(),
+            source,
             agent_label,
             known_agent,
             state,
             presentation,
+            message,
+            message_only: false,
         }
     }
 
@@ -2618,6 +2664,7 @@ impl TerminalState {
         previous_known_agent: Option<Agent>,
         previous_state: AgentState,
         previous_presentation: EffectivePresentation,
+        previous_message: Option<String>,
         now: Instant,
     ) -> Option<EffectiveStateChange> {
         let state = if let Some(status) = self.program_status {
@@ -2633,13 +2680,26 @@ impl TerminalState {
         };
         let agent_label = self.effective_agent_label().map(str::to_string);
         let known_agent = self.effective_known_agent();
+        let source = self.effective_hook_source();
+        let message = self.effective_hook_message();
 
         let presentation = self.effective_presentation_for_state_at(state, now);
         self.clear_expiry_pending_for_hidden_metadata();
 
+        // For `herdr:pi` a blocked report that only changes the message is a new
+        // NeedsAttention event even though the effective state stays `Blocked`.
+        let message_changed = source.as_deref() == Some("herdr:pi")
+            && previous_state == AgentState::Blocked
+            && state == AgentState::Blocked
+            && previous_message != message;
+        let message_only = message_changed
+            && previous_agent_label == agent_label
+            && previous_presentation == presentation;
+
         if previous_agent_label == agent_label
             && previous_state == state
             && previous_presentation == presentation
+            && !message_changed
         {
             return None;
         }
@@ -2650,10 +2710,14 @@ impl TerminalState {
             previous_known_agent,
             previous_state,
             previous_presentation,
+            previous_message,
+            source,
             agent_label,
             known_agent,
             state,
             presentation,
+            message,
+            message_only,
         })
     }
 }
@@ -3076,6 +3140,105 @@ mod tests {
         assert_eq!(terminal.fallback_state, AgentState::Idle);
         assert_eq!(terminal.effective_agent_label(), Some("pi"));
         assert_eq!(terminal.state, AgentState::Working);
+    }
+
+    #[test]
+    fn pi_blocked_message_change_is_a_new_message_only_event() {
+        let mut terminal = test_terminal();
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        let session = crate::agent_resume::AgentSessionRef::id("pi-session").unwrap();
+        anchor_full_lifecycle_session(&mut terminal, Agent::Pi, "herdr:pi", "pi", session.clone());
+
+        let first = terminal
+            .set_hook_authority_with_session_ref(
+                "herdr:pi".into(),
+                "pi".into(),
+                AgentState::Blocked,
+                Some("question A".into()),
+                Some(session.clone()),
+                Some(1),
+            )
+            .and_then(|mutation| mutation.effective_state_change)
+            .expect("first blocked report");
+        assert!(!first.message_only);
+        assert_eq!(first.state, AgentState::Blocked);
+        assert_eq!(first.message.as_deref(), Some("question A"));
+
+        let second = terminal
+            .set_hook_authority_with_session_ref(
+                "herdr:pi".into(),
+                "pi".into(),
+                AgentState::Blocked,
+                Some("question B".into()),
+                Some(session),
+                Some(2),
+            )
+            .and_then(|mutation| mutation.effective_state_change)
+            .expect("message-only blocked report");
+        assert!(second.message_only);
+        assert_eq!(second.previous_state, AgentState::Blocked);
+        assert_eq!(second.state, AgentState::Blocked);
+        assert_eq!(second.previous_message.as_deref(), Some("question A"));
+        assert_eq!(second.message.as_deref(), Some("question B"));
+        assert_eq!(second.source.as_deref(), Some("herdr:pi"));
+    }
+
+    #[test]
+    fn pi_blocked_repeated_message_is_not_a_new_event() {
+        let mut terminal = test_terminal();
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        let session = crate::agent_resume::AgentSessionRef::id("pi-session").unwrap();
+        anchor_full_lifecycle_session(&mut terminal, Agent::Pi, "herdr:pi", "pi", session.clone());
+        terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Blocked,
+            Some("question A".into()),
+            Some(session.clone()),
+            Some(1),
+        );
+
+        let repeated = terminal.set_hook_authority_with_session_ref(
+            "herdr:pi".into(),
+            "pi".into(),
+            AgentState::Blocked,
+            Some("question A".into()),
+            Some(session),
+            Some(2),
+        );
+
+        assert!(
+            repeated
+                .and_then(|mutation| mutation.effective_state_change)
+                .is_none(),
+            "unchanged message must not create a duplicate event"
+        );
+    }
+
+    #[test]
+    fn non_pi_source_blocked_message_change_is_not_a_new_event() {
+        let mut terminal = test_terminal();
+        terminal.set_detected_state(Some(Agent::Codex), AgentState::Working);
+        terminal.set_hook_authority(
+            "custom:codex".into(),
+            "codex".into(),
+            AgentState::Blocked,
+            Some("question A".into()),
+            Some(1),
+        );
+
+        let repeated = terminal.set_hook_authority(
+            "custom:codex".into(),
+            "codex".into(),
+            AgentState::Blocked,
+            Some("question B".into()),
+            Some(2),
+        );
+
+        assert!(
+            repeated.is_none(),
+            "message change from a non-herdr:pi source must not create a new event"
+        );
     }
 
     #[test]

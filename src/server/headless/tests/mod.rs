@@ -7715,6 +7715,267 @@ fn notification_show_api_forwards_one_semantic_client_notification() {
 }
 
 #[test]
+fn message_only_pi_transition_forwards_needs_attention_without_request_sound() {
+    let (writer, control_rx, _render_rx) = test_client_writer();
+    let mut server = test_headless_server();
+    server.app.state.workspaces = ["background", "active"]
+        .map(crate::workspace::Workspace::test_new)
+        .into();
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(1);
+    server.app.state.toast_config.delay_seconds = 0;
+    server.clients.insert(
+        1,
+        ClientConnection::new(
+            (80, 24),
+            Default::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(writer),
+        ),
+    );
+    let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+
+    let sent = server.forward_semantic_agent_transition(
+        0,
+        pane_id,
+        crate::detect::AgentState::Blocked,
+        crate::detect::AgentState::Blocked,
+        Some("pi"),
+        Some("pi"),
+        Some(crate::detect::Agent::Pi),
+        Some("herdr:pi"),
+        Some("full question\nwith lines"),
+        true,
+    );
+    assert!(sent);
+
+    let notification = match read_server_message(
+        control_rx
+            .recv_timeout(Duration::from_millis(100))
+            .expect("semantic message-only notification"),
+    ) {
+        ServerMessage::SemanticNotification(notification) => notification,
+        other => panic!("expected semantic notification, got {other:?}"),
+    };
+    assert_eq!(
+        notification.kind,
+        protocol::SemanticNotificationKind::NeedsAttention
+    );
+    assert_eq!(notification.sound, None);
+    let body = notification.body.expect("needs attention body");
+    assert!(body.contains("full question"), "body={body:?}");
+    assert!(body.contains("with lines"), "body={body:?}");
+}
+
+#[test]
+fn first_pi_block_transition_forwards_request_sound() {
+    let (writer, control_rx, _render_rx) = test_client_writer();
+    let mut server = test_headless_server();
+    server.app.state.workspaces = ["background", "active"]
+        .map(crate::workspace::Workspace::test_new)
+        .into();
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(1);
+    server.app.state.toast_config.delay_seconds = 0;
+    server.clients.insert(
+        1,
+        ClientConnection::new(
+            (80, 24),
+            Default::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(writer),
+        ),
+    );
+    let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+
+    let sent = server.forward_semantic_agent_transition(
+        0,
+        pane_id,
+        crate::detect::AgentState::Working,
+        crate::detect::AgentState::Blocked,
+        Some("pi"),
+        Some("pi"),
+        Some(crate::detect::Agent::Pi),
+        Some("herdr:pi"),
+        Some("first question"),
+        false,
+    );
+    assert!(sent);
+
+    let notification = match read_server_message(
+        control_rx
+            .recv_timeout(Duration::from_millis(100))
+            .expect("semantic first-block notification"),
+    ) {
+        ServerMessage::SemanticNotification(notification) => notification,
+        other => panic!("expected semantic notification, got {other:?}"),
+    };
+    assert_eq!(
+        notification.kind,
+        protocol::SemanticNotificationKind::NeedsAttention
+    );
+    assert_eq!(
+        notification.sound,
+        Some(protocol::SemanticNotificationSound::Request)
+    );
+}
+
+#[test]
+fn non_pi_source_blocked_forward_keeps_context_only_body() {
+    let (writer, control_rx, _render_rx) = test_client_writer();
+    let mut server = test_headless_server();
+    server.app.state.workspaces = ["background", "active"]
+        .map(crate::workspace::Workspace::test_new)
+        .into();
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(1);
+    server.app.state.toast_config.delay_seconds = 0;
+    server.clients.insert(
+        1,
+        ClientConnection::new(
+            (80, 24),
+            Default::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(writer),
+        ),
+    );
+    let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+
+    assert!(
+        server.handle_internal_event_with_forwarding(AppEvent::HookStateReported {
+            pane_id,
+            source: "custom:codex".into(),
+            agent_label: "codex".into(),
+            state: crate::detect::AgentState::Blocked,
+            message: Some("internal details".into()),
+            seq: Some(1),
+            session_ref: None,
+        })
+    );
+
+    let notification = match read_server_message(
+        control_rx
+            .recv_timeout(Duration::from_millis(100))
+            .expect("semantic non-pi notification"),
+    ) {
+        ServerMessage::SemanticNotification(notification) => notification,
+        other => panic!("expected semantic notification, got {other:?}"),
+    };
+    assert_eq!(
+        notification.kind,
+        protocol::SemanticNotificationKind::NeedsAttention
+    );
+    let body = notification.body.expect("needs attention body");
+    assert!(
+        !body.contains("internal details"),
+        "non-herdr:pi message must not reach the body: {body:?}"
+    );
+}
+
+#[test]
+fn pi_hook_state_reported_path_requests_sound_once_and_repeats_message_without_sound() {
+    let (writer, control_rx, _render_rx) = test_client_writer();
+    let mut server = test_headless_server();
+    server.app.state.workspaces = ["background", "active"]
+        .map(crate::workspace::Workspace::test_new)
+        .into();
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(1);
+    server.app.state.toast_config.delay_seconds = 0;
+    server.clients.insert(
+        1,
+        ClientConnection::new(
+            (80, 24),
+            Default::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(writer),
+        ),
+    );
+    let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+
+    server.handle_internal_event_with_forwarding(AppEvent::AgentProcessDetected {
+        pane_id,
+        agent: crate::detect::Agent::Pi,
+        observed_at: Instant::now(),
+    });
+    let terminal_id = server.app.state.workspaces[0]
+        .pane_state(pane_id)
+        .expect("pane")
+        .attached_terminal_id
+        .clone();
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("terminal")
+        .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:pi".into(),
+            agent: "pi".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("pi-session").unwrap(),
+        });
+
+    let report = |server: &mut HeadlessServer, message: &str, seq: u64| {
+        server.handle_internal_event_with_forwarding(AppEvent::HookStateReported {
+            pane_id,
+            source: "herdr:pi".into(),
+            agent_label: "pi".into(),
+            state: crate::detect::AgentState::Blocked,
+            message: Some(message.into()),
+            seq: Some(seq),
+            session_ref: Some(crate::agent_resume::AgentSessionRef::id("pi-session").unwrap()),
+        });
+    };
+
+    report(&mut server, "first question", 1);
+    let first = match read_server_message(
+        control_rx
+            .recv_timeout(Duration::from_millis(100))
+            .expect("first semantic pi notification"),
+    ) {
+        ServerMessage::SemanticNotification(notification) => notification,
+        other => panic!("expected semantic notification, got {other:?}"),
+    };
+    assert_eq!(
+        first.kind,
+        protocol::SemanticNotificationKind::NeedsAttention
+    );
+    assert_eq!(
+        first.sound,
+        Some(protocol::SemanticNotificationSound::Request)
+    );
+    assert!(first
+        .body
+        .as_deref()
+        .unwrap_or_default()
+        .contains("first question"));
+
+    report(&mut server, "second question", 2);
+    let second = match read_server_message(
+        control_rx
+            .recv_timeout(Duration::from_millis(100))
+            .expect("second semantic pi notification"),
+    ) {
+        ServerMessage::SemanticNotification(notification) => notification,
+        other => panic!("expected semantic notification, got {other:?}"),
+    };
+    assert_eq!(
+        second.kind,
+        protocol::SemanticNotificationKind::NeedsAttention
+    );
+    assert_eq!(second.sound, None);
+    assert!(second
+        .body
+        .as_deref()
+        .unwrap_or_default()
+        .contains("second question"));
+}
+
+#[test]
 fn notification_show_api_preserves_colon_in_forwarded_title() {
     let mut server = test_headless_server();
     let (client_tx, client_control_rx, _client_rx) = test_client_writer();

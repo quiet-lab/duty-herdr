@@ -73,9 +73,11 @@ type Handler = (event: unknown, context: unknown) => unknown;
 function createExtensionHarness() {
   const handlers = new Map<string, Handler>();
   const eventHandlers = new Map<string, Handler>();
+  const emitted = new Map<string, unknown[]>();
   return {
     handlers,
     eventHandlers,
+    emitted,
     pi: {
       on(event: string, handler: Handler) {
         handlers.set(event, handler);
@@ -84,6 +86,11 @@ function createExtensionHarness() {
         on(event: string, handler: Handler) {
           eventHandlers.set(event, handler);
           return () => {};
+        },
+        emit(event: string, data: unknown) {
+          const events = emitted.get(event) ?? [];
+          events.push(data);
+          emitted.set(event, events);
         },
       },
     },
@@ -296,6 +303,46 @@ test("Pi reports a Windows session path", async () => {
   await waitFor(() => requests.length === 2);
 
   expect(requests.map(requestSessionPath)).toEqual([sessionPath, sessionPath]);
+});
+
+test("Pi emits blocked restore before the first state publication", async () => {
+  const requests = await startRecordingServer("pi-blocked-restore");
+  const { eventHandlers, handlers, pi, emitted } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  process.env.HERDR_WORKSPACE_ID = "pi-workspace";
+  const context = {
+    ...piContext(() => true),
+    cwd: "/work/pi-ask-user",
+    sessionManager: {
+      getSessionFile: () => undefined,
+      getSessionId: () => "pi-session",
+    },
+  };
+  const sessionStart = handlers.get("session_start");
+  expect(sessionStart).toBeDefined();
+  const sessionStartResult = sessionStart?.({ reason: "startup" }, context);
+
+  // The restore request is emitted synchronously, before any pane.report_agent
+  // state publication.
+  expect(emitted.get("herdr:blocked:restore")).toEqual([
+    { workspace: "pi-workspace", cwd: "/work/pi-ask-user" },
+  ]);
+  expect(requestStates(requests)).toEqual([]);
+
+  // Simulate the ask-user package answering the restore through the blocked
+  // listener: the restored question becomes the first published state.
+  eventHandlers.get("herdr:blocked")?.({ active: true, label: "approval" }, context);
+
+  await sessionStartResult;
+  await waitFor(() => requestStates(requests).length === 1);
+
+  expect(requestStates(requests)).toEqual(["blocked"]);
+  expect(
+    requests.filter(isRecord).map(requestMessage).filter((message) => message !== undefined),
+  ).toEqual(["approval"]);
+  delete process.env.HERDR_WORKSPACE_ID;
 });
 
 test("Pi reports idle only after the agent settles", async () => {
@@ -680,6 +727,13 @@ function requestSessionPath(request: unknown): unknown {
     return undefined;
   }
   return request.params.agent_session_path;
+}
+
+function requestMessage(request: unknown): unknown {
+  if (!isRecord(request) || !isRecord(request.params)) {
+    return undefined;
+  }
+  return request.params.message;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

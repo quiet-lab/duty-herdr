@@ -1078,6 +1078,7 @@ impl App {
                     kind: crate::app::state::ToastKind::UpdateInstalled,
                     title: "reloaded config".to_string(),
                     context: "using config.toml".to_string(),
+                    body: None,
                     position: None,
                     target: None,
                 });
@@ -1090,6 +1091,7 @@ impl App {
                     kind: crate::app::state::ToastKind::UpdateInstalled,
                     title: "reloaded config".to_string(),
                     context: "with warnings".to_string(),
+                    body: None,
                     position: None,
                     target: None,
                 });
@@ -1325,6 +1327,7 @@ mod tests {
             kind: crate::app::state::ToastKind::NeedsAttention,
             title: "pi needs attention".to_string(),
             context: "background · 2".to_string(),
+            body: None,
             position: None,
             target: None,
         });
