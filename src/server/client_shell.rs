@@ -711,6 +711,7 @@ mod tests {
             checkout_key: "/srv/code/herdr".into(),
             repo_name: "herdr".into(),
             repo_root: std::path::PathBuf::from("/srv/code/herdr"),
+            main_worktree_root: std::path::PathBuf::from("/srv/code/herdr"),
             is_linked_worktree: false,
         });
         app.state.workspaces = vec![workspace];

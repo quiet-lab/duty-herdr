@@ -1838,6 +1838,7 @@ mod tests {
             checkout_key: "/srv/code/herdr".into(),
             repo_name: "herdr".into(),
             repo_root: PathBuf::from("/srv/code/herdr"),
+            main_worktree_root: PathBuf::from("/srv/code/herdr"),
             is_linked_worktree: false,
         });
         assert_eq!(ws.place_label(), "herdr");

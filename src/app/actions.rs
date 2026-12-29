@@ -2906,6 +2906,7 @@ mod tests {
                     checkout_key: "/other/checkout".into(),
                     repo_name: "other".into(),
                     repo_root: "/other/repo".into(),
+                    main_worktree_root: "/other/repo".into(),
                     is_linked_worktree: false,
                 }),
             }],

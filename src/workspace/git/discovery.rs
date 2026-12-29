@@ -10,6 +10,9 @@ pub struct GitSpaceMetadata {
     pub checkout_key: String,
     pub repo_name: String,
     pub repo_root: PathBuf,
+    /// Main worktree path shared by the checkout and all its linked worktrees;
+    /// the standalone Git directory or embedded bare container otherwise.
+    pub(crate) main_worktree_root: PathBuf,
     pub is_linked_worktree: bool,
 }
 
@@ -124,11 +127,20 @@ pub(super) fn git_space_metadata_from_info(info: &GitWorktreeInfo) -> GitSpaceMe
         .and_then(|name| name.to_str())
         .unwrap_or("repo")
         .to_string();
+    // An ordinary checkout keeps its discovered root even when its Git
+    // directory is separate or nested in a parent repository. Linked and bare
+    // spaces use the existing common repository/container path instead.
+    let main_worktree_root = if info.is_linked_worktree || info.is_bare {
+        label_path.to_path_buf()
+    } else {
+        info.repo_root.clone()
+    };
     GitSpaceMetadata {
         key,
         checkout_key,
         repo_name,
         repo_root: info.repo_root.clone(),
+        main_worktree_root,
         is_linked_worktree: info.is_linked_worktree,
     }
 }
@@ -706,6 +718,10 @@ mod tests {
             canonicalize_best_effort_path(&metadata.repo_root),
             canonicalize_best_effort_path(&bare)
         );
+        assert_eq!(
+            metadata.main_worktree_root,
+            canonicalize_best_effort_path(&bare)
+        );
         assert!(!metadata.is_linked_worktree);
 
         std::fs::remove_dir_all(bare).unwrap();
@@ -724,6 +740,10 @@ mod tests {
         let checkout_auto_label = automatic_workspace_label(&checkout, &checkout_space.repo_root);
 
         assert_eq!(bare_space.key, checkout_space.key);
+        assert_eq!(
+            bare_space.main_worktree_root,
+            checkout_space.main_worktree_root
+        );
         assert_eq!(bare_space.repo_name, ".bare");
         assert_eq!(checkout_space.repo_name, bare_space.repo_name);
         assert_eq!(bare_auto_label, bare.file_name().unwrap().to_str().unwrap());
@@ -780,6 +800,11 @@ mod tests {
 
         assert_eq!(source.repo_name, "reported-repo");
         assert_eq!(linked.repo_name, source.repo_name);
+        assert_eq!(
+            source.main_worktree_root,
+            canonicalize_best_effort_path(&repo)
+        );
+        assert_eq!(linked.main_worktree_root, source.main_worktree_root);
 
         std::fs::remove_dir_all(base).unwrap();
     }

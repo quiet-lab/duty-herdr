@@ -211,18 +211,18 @@ mod tests {
 
         // Without an agent the manual workspace and tab labels are hidden:
         // both show the place and the foreground process.
-        assert_eq!(app.window_title().as_deref(), Some("herd/herd"));
+        assert_eq!(app.window_title().as_deref(), Some("📁 herd/📁 herd"));
         root_terminal(&mut app, 0).set_foreground_process(Some("nvim".into()));
         assert_eq!(
             app.window_title().as_deref(),
-            Some("herd · nvim/herd · nvim")
+            Some("📁 herd · nvim/📁 herd · nvim")
         );
 
         // The manual labels show only while an agent is detected in the tab.
         app.state.workspaces[0].tabs[0].custom_name = Some("build".into());
         assert_eq!(
             app.window_title().as_deref(),
-            Some("herd · nvim/herd · nvim")
+            Some("📁 herd · nvim/📁 herd · nvim")
         );
         root_terminal(&mut app, 0).set_detected_state(
             Some(crate::detect::Agent::Pi),
@@ -231,13 +231,13 @@ mod tests {
         assert_eq!(app.window_title().as_deref(), Some("herd/build"));
         app.state.workspaces[0].tabs[0].custom_name = None;
         let title = app.window_title().unwrap();
-        assert!(title.starts_with("herd/herd · "), "{title}");
+        assert!(title.starts_with("herd/📁 herd · "), "{title}");
         assert!(!title.ends_with("nvim"), "{title}");
 
         // Without a manual workspace label the agent names the workspace.
         app.state.workspaces[0].custom_name = None;
         let title = app.window_title().unwrap();
-        assert!(title.starts_with("herd · "), "{title}");
+        assert!(title.starts_with("📁 herd · "), "{title}");
         assert!(!title.contains("nvim"), "{title}");
     }
 
