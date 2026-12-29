@@ -47,11 +47,31 @@ struct DirRule {
 }
 
 /// `[ui.workspace_symbols]` with `~` expanded, ready for prefix matching.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WorkspaceSymbolRules {
     dirs: Vec<DirRule>,
     outside: Option<SymbolSet>,
     color_rule: crate::config::WorkspaceColorRule,
+}
+
+fn builtin_outside() -> SymbolSet {
+    SymbolSet {
+        main: Some("📁".to_owned()),
+        tasks: ["🧩", "🌿", "🔧", "⭐"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+impl Default for WorkspaceSymbolRules {
+    fn default() -> Self {
+        Self {
+            dirs: Vec::new(),
+            outside: Some(builtin_outside()),
+            color_rule: crate::config::WorkspaceColorRule::default(),
+        }
+    }
 }
 
 impl WorkspaceSymbolRules {
@@ -73,10 +93,9 @@ impl WorkspaceSymbolRules {
                 }
             })
             .collect();
-        let outside = config
-            .outside
-            .as_ref()
-            .map(|set| SymbolSet::from_parts(set.main.as_ref(), &set.tasks));
+        let outside = Some(config.outside.as_ref().map_or_else(builtin_outside, |set| {
+            SymbolSet::from_parts(set.main.as_ref(), &set.tasks)
+        }));
         Self {
             dirs,
             outside,
@@ -251,14 +270,14 @@ pub(crate) fn allocate_child_tokens(
 }
 
 impl crate::workspace::Workspace {
-    /// Directory that selects the symbol set: the Git checkout root of the
-    /// first tab's root pane, or its cwd outside Git, as last admitted by the
-    /// workspace identity refresh.
+    /// Directory that selects the symbol set: the main worktree root of the
+    /// repository (shared by linked worktrees) of the first tab's root pane, or
+    /// its cwd outside Git, as last admitted by the workspace identity refresh.
     pub(crate) fn symbol_dir(&self) -> &Path {
         self.cached_git_space
             .as_ref()
             .map_or(self.cached_identity_cwd.as_path(), |space| {
-                space.repo_root.as_path()
+                space.main_worktree_root.as_path()
             })
     }
 
@@ -460,6 +479,184 @@ tasks = ["o"]
         );
     }
 
+    fn clear_report(ws: &mut Workspace, key: &str) {
+        ws.metadata_tokens.patch(
+            HashMap::from([(key.to_owned(), None)]),
+            None,
+            Instant::now(),
+        );
+    }
+
+    fn test_base(name: &str) -> PathBuf {
+        let unique = format!(
+            "herdr-workspace-symbols-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::canonicalize(path).unwrap()
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    struct GitFixture {
+        base: PathBuf,
+        main: PathBuf,
+        linked: PathBuf,
+        clone: PathBuf,
+    }
+
+    /// Real main checkout, a linked worktree outside it, and an independent
+    /// clone of the same remote.
+    fn git_fixture(name: &str) -> GitFixture {
+        let base = test_base(name);
+        let seed = base.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git(&seed, &["init", "--quiet"]);
+        git(&seed, &["config", "user.email", "herdr@example.invalid"]);
+        git(&seed, &["config", "user.name", "Herdr Test"]);
+        git(
+            &seed,
+            &["commit", "--quiet", "--allow-empty", "-m", "initial"],
+        );
+        let remote = base.join("remote.git");
+        git(
+            &base,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                seed.to_str().unwrap(),
+                remote.to_str().unwrap(),
+            ],
+        );
+        let main = base.join("main");
+        git(
+            &base,
+            &[
+                "clone",
+                "--quiet",
+                remote.to_str().unwrap(),
+                main.to_str().unwrap(),
+            ],
+        );
+        let clone = base.join("clone");
+        git(
+            &base,
+            &[
+                "clone",
+                "--quiet",
+                remote.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        let linked = base.join("linked");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "linked",
+                linked.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        GitFixture {
+            base,
+            main,
+            linked,
+            clone,
+        }
+    }
+
+    fn git_workspace(path: &Path) -> Workspace {
+        let mut ws = workspace_in(path.to_str().unwrap());
+        ws.cached_git_space = crate::workspace::git_space_metadata(path);
+        ws
+    }
+
+    fn dir_rule(path: &Path, main: &str, tasks: &[&str]) -> String {
+        let tasks = tasks
+            .iter()
+            .map(|task| format!("{task:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "[[ui.workspace_symbols.dirs]]\npath = {:?}\nmain = {main:?}\ntasks = [{tasks}]\n",
+            path.to_str().unwrap()
+        )
+    }
+
+    fn outside_rule(main: &str, tasks: &[&str]) -> String {
+        let tasks = tasks
+            .iter()
+            .map(|task| format!("{task:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("[ui.workspace_symbols.outside]\nmain = {main:?}\ntasks = [{tasks}]\n")
+    }
+
+    fn embedded_bare_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let base = test_base(name);
+        let seed = base.join("seed");
+        let container = base.join("reported-repo");
+        let bare = container.join(".bare");
+        let checkout = container.join("develop");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::create_dir_all(&container).unwrap();
+        git(&seed, &["init", "--quiet"]);
+        git(&seed, &["config", "user.email", "herdr@example.invalid"]);
+        git(&seed, &["config", "user.name", "Herdr Test"]);
+        git(
+            &seed,
+            &["commit", "--quiet", "--allow-empty", "-m", "initial"],
+        );
+        git(
+            &base,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                seed.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(container.join(".git"), "gitdir: ./.bare\n").unwrap();
+        git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "develop",
+                checkout.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        (base, container)
+    }
+
     fn make_child(state: &mut AppState, child: usize, parent: usize) {
         make_child_seeded(state, child, parent, child as u64);
     }
@@ -604,13 +801,23 @@ tasks = ["o"]
     }
 
     #[test]
-    fn outside_applies_only_when_configured() {
+    fn builtin_outside_applies_when_not_configured() {
         let rules = rules("[[ui.workspace_symbols.dirs]]\npath = \"/work\"\nmain = \"W\"\n");
-        assert_eq!(rules.main_for(Path::new("/elsewhere")), None);
-        assert!(rules.set_for(Path::new("/elsewhere")).is_none());
+        assert_eq!(rules.main_for(Path::new("/elsewhere")), Some("📁"));
+        assert_eq!(
+            rules
+                .set_for(Path::new("/elsewhere"))
+                .map(|set| set.tasks.clone()),
+            Some(vec![
+                "🧩".to_owned(),
+                "🌿".to_owned(),
+                "🔧".to_owned(),
+                "⭐".to_owned()
+            ])
+        );
         assert_eq!(
             WorkspaceSymbolRules::default().main_for(Path::new("/work")),
-            None
+            Some("📁")
         );
     }
 
@@ -639,6 +846,7 @@ tasks = ["o"]
             checkout_key: "/work/pets/duty".into(),
             repo_name: "duty".into(),
             repo_root: PathBuf::from("/work/pets/duty"),
+            main_worktree_root: PathBuf::from("/work/pets/duty"),
             is_linked_worktree: false,
         });
         assert_eq!(ws.herdr_tokens(&rules).0, Some("🦁"));
@@ -654,11 +862,11 @@ tasks = ["o"]
     }
 
     #[test]
-    fn workspace_without_matching_rule_has_no_tokens() {
+    fn workspace_without_matching_rule_gets_builtin_main_without_color() {
         let ws = workspace_in("/work");
-        assert!(ws
-            .effective_tokens(&WorkspaceSymbolRules::default())
-            .is_empty());
+        let tokens = ws.effective_tokens(&WorkspaceSymbolRules::default());
+        assert_eq!(tokens.get(SYMBOL_TOKEN).map(String::as_str), Some("📁"));
+        assert_eq!(tokens.get(COLOR_TOKEN), None);
     }
 
     #[test]
@@ -814,19 +1022,15 @@ tasks = ["o"]
     }
 
     #[test]
-    fn child_without_parent_rule_gets_no_tokens() {
+    fn child_without_parent_record_gets_builtin_tasks() {
         let mut state = state_with(
             "[[ui.workspace_symbols.dirs]]\npath = \"/work\"\ntasks = [\"a\"]\n",
             &["/elsewhere", "/work"],
         );
         make_child(&mut state, 1, 0);
-        assert_eq!(
-            state.workspaces[1].assigned_tokens,
-            Some(AssignedWorkspaceTokens::default())
-        );
-        assert!(state.workspaces[1]
-            .effective_tokens(&state.workspace_symbols)
-            .is_empty());
+        let assigned = state.workspaces[1].assigned_tokens.clone().unwrap();
+        assert_eq!(assigned.symbol.as_deref(), Some("🧩"));
+        assert!(assigned.color.is_some());
     }
 
     #[test]
@@ -865,6 +1069,276 @@ tasks = ["o"]
         assert_eq!(empty, serde_json::json!({}));
         let read: AssignedWorkspaceTokens = serde_json::from_str("{}").unwrap();
         assert_eq!(read, AssignedWorkspaceTokens::default());
+    }
+
+    #[test]
+    fn linked_worktree_gets_main_and_child_tasks_of_main_record() {
+        let fixture = git_fixture("linked-main-record");
+        let main_rules = format!(
+            "{}{}",
+            dir_rule(&fixture.main, "M", &["T1", "T2"]),
+            outside_rule("O", &["o1"])
+        );
+        let rules = rules(&main_rules);
+        let main_ws = git_workspace(&fixture.main);
+        let linked_ws = git_workspace(&fixture.linked);
+        let clone_ws = git_workspace(&fixture.clone);
+
+        assert_eq!(main_ws.herdr_tokens(&rules), (Some("M"), None));
+        // A linked worktree outside the configured path still matches the
+        // record of its main worktree.
+        assert_eq!(linked_ws.herdr_tokens(&rules), (Some("M"), None));
+        // An independent clone of the same remote keeps its own path and only
+        // matches the explicit outside record.
+        assert_eq!(clone_ws.herdr_tokens(&rules), (Some("O"), None));
+
+        let mut state = AppState::test_new();
+        state.workspace_symbols = rules;
+        state.workspaces = vec![linked_ws, workspace_in("/elsewhere/child")];
+        make_child(&mut state, 1, 0);
+        let child = state.workspaces[1].effective_tokens(&state.workspace_symbols);
+        assert_eq!(child.get(SYMBOL_TOKEN).map(String::as_str), Some("T1"));
+        assert!(child
+            .get(COLOR_TOKEN)
+            .is_some_and(|color| color.starts_with('#')));
+
+        std::fs::remove_dir_all(&fixture.base).unwrap();
+    }
+
+    #[test]
+    fn clone_without_outside_gets_builtin_not_main_record() {
+        let fixture = git_fixture("clone-builtin");
+        let rules = rules(&dir_rule(&fixture.main, "M", &["T1"]));
+        let clone_ws = git_workspace(&fixture.clone);
+
+        assert_eq!(clone_ws.herdr_tokens(&rules), (Some("📁"), None));
+
+        std::fs::remove_dir_all(&fixture.base).unwrap();
+    }
+
+    #[test]
+    fn builtin_fallback_gives_main_and_tasks_without_outside() {
+        let rules = rules(&dir_rule(Path::new("/work"), "W", &["w"]));
+        let root = workspace_in("/elsewhere/project");
+        assert_eq!(
+            root.herdr_tokens(&rules),
+            (Some("📁"), None),
+            "unmatched root gets the built-in main"
+        );
+
+        let default_rules = WorkspaceSymbolRules::default();
+        assert_eq!(default_rules.main_for(Path::new("/elsewhere")), Some("📁"));
+        assert_eq!(
+            default_rules
+                .set_for(Path::new("/elsewhere"))
+                .map(|set| set.tasks.clone()),
+            Some(vec![
+                "🧩".to_owned(),
+                "🌿".to_owned(),
+                "🔧".to_owned(),
+                "⭐".to_owned()
+            ])
+        );
+
+        let mut state = state_with(
+            &dir_rule(Path::new("/work"), "W", &["w"]),
+            &[
+                "/elsewhere/parent",
+                "/elsewhere/child1",
+                "/elsewhere/child2",
+                "/elsewhere/child3",
+                "/elsewhere/child4",
+                "/elsewhere/child5",
+            ],
+        );
+        for child in 1..=5 {
+            make_child(&mut state, child, 0);
+        }
+        let symbol = |index: usize| {
+            state.workspaces[index]
+                .herdr_tokens(&state.workspace_symbols)
+                .0
+                .map(str::to_owned)
+        };
+        assert_eq!(symbol(1).as_deref(), Some("🧩"));
+        assert_eq!(symbol(2).as_deref(), Some("🌿"));
+        assert_eq!(symbol(3).as_deref(), Some("🔧"));
+        assert_eq!(symbol(4).as_deref(), Some("⭐"));
+        assert_eq!(symbol(5), None);
+        for child in 1..=5 {
+            let color = color_of(&state, child);
+            assert_in_ranges(&color);
+        }
+    }
+
+    #[test]
+    fn explicit_and_empty_outside_override_the_builtin_set() {
+        let explicit = rules(&format!(
+            "{}{}",
+            dir_rule(Path::new("/work"), "W", &["w"]),
+            outside_rule("O", &["oT"])
+        ));
+        let mut state = state_with("", &["/elsewhere", "/elsewhere/child"]);
+        state.workspace_symbols = explicit;
+        assert_eq!(
+            state.workspaces[0].herdr_tokens(&state.workspace_symbols),
+            (Some("O"), None)
+        );
+        make_child(&mut state, 1, 0);
+        assert_eq!(
+            state.workspaces[1].herdr_tokens(&state.workspace_symbols).0,
+            Some("oT")
+        );
+
+        let empty = rules(&format!(
+            "{}
+[ui.workspace_symbols.outside]
+",
+            dir_rule(Path::new("/work"), "W", &["w"])
+        ));
+        let mut state = state_with(
+            &format!(
+                "{}
+[ui.workspace_symbols.outside]
+",
+                dir_rule(Path::new("/work"), "W", &["w"])
+            ),
+            &["/elsewhere", "/elsewhere/child"],
+        );
+        assert_eq!(
+            state.workspaces[0].herdr_tokens(&empty),
+            (None, None),
+            "empty outside disables the built-in main"
+        );
+        make_child(&mut state, 1, 0);
+        let (symbol, color) = state.workspaces[1].herdr_tokens(&state.workspace_symbols);
+        assert_eq!(symbol, None, "empty outside disables the built-in tasks");
+        let color = color.expect("child still gets a rule color");
+        assert_in_ranges(color);
+    }
+
+    #[test]
+    fn ordinary_repository_and_subdirectory_use_root_record() {
+        let base = test_base("ordinary-subdir");
+        let repo = base.join("repo");
+        let subdir = repo.join("deep").join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        git(&repo, &["init", "--quiet"]);
+        git(&repo, &["config", "user.email", "herdr@example.invalid"]);
+        git(&repo, &["config", "user.name", "Herdr Test"]);
+        git(
+            &repo,
+            &["commit", "--quiet", "--allow-empty", "-m", "initial"],
+        );
+        let rules = rules(&format!(
+            "{}{}",
+            dir_rule(&repo, "M", &["T"]),
+            outside_rule("O", &["o"])
+        ));
+
+        assert_eq!(git_workspace(&repo).herdr_tokens(&rules), (Some("M"), None));
+        assert_eq!(
+            git_workspace(&subdir).herdr_tokens(&rules),
+            (Some("M"), None)
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn linked_worktree_reported_tokens_override_and_reveal_herdr_symbol() {
+        let fixture = git_fixture("linked-reported");
+        let rules = rules(&format!(
+            "{}{}",
+            dir_rule(&fixture.main, "M", &["T"]),
+            outside_rule("O", &["o"])
+        ));
+        let mut ws = git_workspace(&fixture.linked);
+        report(&mut ws, SYMBOL_TOKEN, "X");
+        report(&mut ws, COLOR_TOKEN, "#123456");
+        let tokens = ws.effective_tokens(&rules);
+        assert_eq!(tokens.get(SYMBOL_TOKEN).map(String::as_str), Some("X"));
+        assert_eq!(tokens.get(COLOR_TOKEN).map(String::as_str), Some("#123456"));
+
+        clear_report(&mut ws, SYMBOL_TOKEN);
+        clear_report(&mut ws, COLOR_TOKEN);
+        let tokens = ws.effective_tokens(&rules);
+        assert_eq!(tokens.get(SYMBOL_TOKEN).map(String::as_str), Some("M"));
+        assert_eq!(tokens.get(COLOR_TOKEN), None);
+
+        std::fs::remove_dir_all(&fixture.base).unwrap();
+    }
+
+    #[test]
+    fn ordinary_repository_with_separate_git_dir_uses_checkout_root() {
+        let base = test_base("separate-git-dir");
+        let work = base.join("work");
+        let meta = base.join("meta");
+        let separate = format!("--separate-git-dir={}", meta.display());
+        git(
+            &base,
+            &["init", "--quiet", &separate, work.to_str().unwrap()],
+        );
+        let rules = rules(&format!(
+            "{}{}",
+            dir_rule(&work, "M", &["T"]),
+            outside_rule("O", &["o"])
+        ));
+
+        assert_eq!(git_workspace(&work).herdr_tokens(&rules), (Some("M"), None));
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn bare_and_embedded_bare_use_existing_repository_path() {
+        let base = test_base("bare-symbols");
+        let bare = base.join("standalone.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "--quiet", "--bare", "."]);
+        let bare_rules = rules(&format!(
+            "{}{}",
+            dir_rule(&bare, "B", &[]),
+            outside_rule("O", &[])
+        ));
+        assert_eq!(
+            git_workspace(&bare).herdr_tokens(&bare_rules),
+            (Some("B"), None)
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+
+        let (base, container) = embedded_bare_fixture("embedded-bare-symbols");
+        let embedded_rules = rules(&format!(
+            "{}{}",
+            dir_rule(&container, "E", &[]),
+            outside_rule("O", &[])
+        ));
+        assert_eq!(
+            git_workspace(&container).herdr_tokens(&embedded_rules),
+            (Some("E"), None)
+        );
+        assert_eq!(
+            git_workspace(&container.join("develop")).herdr_tokens(&embedded_rules),
+            (Some("E"), None)
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn equal_length_prefixes_keep_the_first_configured_entry() {
+        let toml = format!(
+            "{}{}",
+            r#"[[ui.workspace_symbols.dirs]]
+path = "/work/a"
+main = "X"
+[[ui.workspace_symbols.dirs]]
+path = "/work/a"
+main = "Y"
+"#,
+            outside_rule("O", &[])
+        );
+        let rules = rules(&toml);
+        assert_eq!(rules.main_for(Path::new("/work/a/sub")), Some("X"));
     }
 
     #[test]

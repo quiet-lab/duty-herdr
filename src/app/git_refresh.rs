@@ -349,6 +349,7 @@ mod tests {
                     checkout_key: "/".into(),
                     repo_name: "repo".into(),
                     repo_root: cache_key.clone(),
+                    main_worktree_root: cache_key.clone(),
                     is_linked_worktree: false,
                 }),
             },

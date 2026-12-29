@@ -1028,6 +1028,7 @@ mod tests {
                     ("jj_status".into(), Some("2 changes".into())),
                 ]),
                 std::collections::HashMap::from([
+                    ("symbol".into(), "📁".into()),
                     ("summary".into(), "reviewing auth".into()),
                     ("jj_status".into(), "2 changes".into()),
                 ]),
@@ -1037,7 +1038,10 @@ mod tests {
                     ("summary".into(), Some("done".into())),
                     ("jj_status".into(), None),
                 ]),
-                std::collections::HashMap::from([("summary".into(), "done".into())]),
+                std::collections::HashMap::from([
+                    ("symbol".into(), "📁".into()),
+                    ("summary".into(), "done".into()),
+                ]),
             ),
         ] {
             let response = app.handle_api_request(crate::api::schema::Request {
@@ -1096,10 +1100,14 @@ mod tests {
 
         app.expire_metadata_at(deadline, deadline);
 
-        assert!(app.workspace_info(0).tokens.is_empty());
+        let tokens = app.workspace_info(0).tokens;
+        assert_eq!(tokens.get("symbol").map(String::as_str), Some("📁"));
+        assert!(!tokens.contains_key("summary"));
         assert!(event_hub.events_after(0).iter().any(|(_, event)| matches!(
             &event.data,
-            EventData::WorkspaceMetadataUpdated { workspace } if workspace.tokens.is_empty()
+            EventData::WorkspaceMetadataUpdated { workspace }
+                if workspace.tokens.get("symbol").map(String::as_str) == Some("📁")
+                    && !workspace.tokens.contains_key("summary")
         )));
     }
 
@@ -1219,12 +1227,11 @@ tasks = ["🦄", "🦌"]
                 .and_then(|tokens| tokens.symbol.as_deref()),
             Some("🦌")
         );
-        // Another parent in a directory without a rule leaves no pair.
+        // Another parent without a matching record gives the built-in pair.
         set_parent(&mut app, 1, Some(2));
-        assert_eq!(
-            app.state.workspaces[1].assigned_tokens,
-            Some(crate::workspace_symbols::AssignedWorkspaceTokens::default())
-        );
+        let reassigned = app.state.workspaces[1].assigned_tokens.clone().unwrap();
+        assert_eq!(reassigned.symbol.as_deref(), Some("🧩"));
+        assert!(reassigned.color.is_some());
         set_parent(&mut app, 1, None);
         assert_eq!(app.state.workspaces[1].assigned_tokens, None);
         assert_eq!(
