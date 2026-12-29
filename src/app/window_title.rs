@@ -338,7 +338,7 @@ main = "S"
         root_terminal(&mut app, 0).set_foreground_process(Some("nvim".into()));
         assert_eq!(
             app.window_title().as_deref(),
-            Some("herd · nvim/herd · nvim")
+            Some("📁 herd · nvim/📁 herd · nvim")
         );
 
         app.state.workspaces[0].custom_name = Some("build".into());

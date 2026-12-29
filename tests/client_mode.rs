@@ -1247,15 +1247,15 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
     let created = send_json_request(
         &api_socket,
         &serde_json::json!({
-            "id": "local-returned", "method": "workspace.create",
-            "params": {"cwd": workspace_cwd("local-returned"), "focus": true, "label": "local-returned"},
+            "id": "local-ret", "method": "workspace.create",
+            "params": {"cwd": workspace_cwd("local-ret"), "focus": true, "label": "local-ret"},
         })
         .to_string(),
     );
     assert_eq!(created["result"]["type"], "workspace_created");
     assert!(
         wait_until(Duration::from_secs(12), Duration::from_millis(20), || {
-            screen_text().contains("local-returned")
+            screen_text().contains("local-ret")
         }),
         "Local must reconnect with fresh metadata"
     );
@@ -1288,7 +1288,7 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
         assert_eq!(unsafe { libc::kill(bridge, libc::SIGSTOP) }, 0);
         let _resume_bridge = ResumeBridge(bridge);
         input
-            .write_all(&sidebar_row_click(&screen_text(), "local-returned"))
+            .write_all(&sidebar_row_click(&screen_text(), "local-ret"))
             .unwrap();
         assert!(
             wait_until(Duration::from_secs(3), Duration::from_millis(20), || {
@@ -1341,7 +1341,7 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
     // Select the fresh workspace below Local's restored workspace.
     // A fast shutdown may leave no saved workspace, so locate the actual row.
     input
-        .write_all(&sidebar_row_click(&screen_text(), "local-returned"))
+        .write_all(&sidebar_row_click(&screen_text(), "local-ret"))
         .unwrap();
     assert!(
         wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
