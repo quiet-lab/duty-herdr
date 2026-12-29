@@ -327,4 +327,28 @@ main = "S"
 
         assert_eq!(app.window_title().as_deref(), Some("[]"));
     }
+
+    #[test]
+    fn workspace_tab_ids_window_title_keeps_legacy_labels() {
+        let mut app = test_app();
+        app.state.workspaces[0].id = "w7M".into();
+        app.state.workspaces[0].cached_identity_cwd = "/srv/herd".into();
+        app.state.workspaces[0].cached_git_space = None;
+        app.configure_window_title("{workspace}/{tab}");
+        root_terminal(&mut app, 0).set_foreground_process(Some("nvim".into()));
+        assert_eq!(
+            app.window_title().as_deref(),
+            Some("herd · nvim/herd · nvim")
+        );
+
+        app.state.workspaces[0].custom_name = Some("build".into());
+        app.state.workspaces[0].tabs[0].custom_name = Some("review".into());
+        root_terminal(&mut app, 0).set_detected_state(
+            Some(crate::detect::Agent::Pi),
+            crate::detect::AgentState::Working,
+        );
+        let title = app.window_title().expect("window title");
+        assert_eq!(title, "build/review");
+        assert!(!title.contains("7M"), "{title}");
+    }
 }

@@ -69,6 +69,31 @@ pub(crate) fn display_label<'a>(
     }
 }
 
+/// Inserts a public identifier into a label: after the workspace symbol when
+/// an automatic label begins with it, otherwise before the label. Manual
+/// labels pass `None` for the symbol, so they get the identifier without a
+/// symbol.
+pub(crate) fn compose_label_with_id(label: &str, symbol: Option<&str>, id: &str) -> String {
+    if let Some(symbol) = non_empty(symbol) {
+        if let Some(rest) = label
+            .strip_prefix(symbol)
+            .filter(|rest| rest.starts_with(' '))
+        {
+            return format!("{symbol} {id}{rest}");
+        }
+    }
+    format!("{id} {label}")
+}
+
+/// The `symbol` token with the workspace identifier: `<symbol> <id>`, or the
+/// identifier alone when the workspace has no symbol.
+pub(crate) fn compose_symbol_with_id(symbol: Option<&str>, id: &str) -> String {
+    match non_empty(symbol) {
+        Some(symbol) => format!("{symbol} {id}"),
+        None => id.to_owned(),
+    }
+}
+
 pub(crate) fn non_empty(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.is_empty())
 }
@@ -112,6 +137,25 @@ mod tests {
         assert_eq!(facts.app, Some("nvim"));
         let facts = LabelFacts::new(None, Some("herdr"), Some("opus"), Some("nvim"));
         assert_eq!(facts.app, Some("opus"));
+    }
+
+    #[test]
+    fn public_id_inserts_after_symbol_and_before_manual_label() {
+        assert_eq!(
+            compose_label_with_id("🦄 herdr · pi", Some("🦄"), "7M"),
+            "🦄 7M herdr · pi"
+        );
+        assert_eq!(
+            compose_label_with_id("herdr · pi", None, "7M"),
+            "7M herdr · pi"
+        );
+        assert_eq!(compose_label_with_id("review", None, "7M"), "7M review");
+        assert_eq!(
+            compose_label_with_id("review", Some("🦄"), "7M:2"),
+            "7M:2 review"
+        );
+        assert_eq!(compose_symbol_with_id(Some("🦄"), "7M"), "🦄 7M");
+        assert_eq!(compose_symbol_with_id(None, "8"), "8");
     }
 
     #[test]

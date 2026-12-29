@@ -160,6 +160,12 @@ pub(crate) struct SpaceTokenContext<'a> {
     pub(crate) auto_label: Option<&'a str>,
     /// Whether the first tab, which the workspace row describes, is active.
     pub(crate) first_tab_active: bool,
+    /// Canonical workspace handle for the `symbol` token, without `w`.
+    pub(crate) workspace_handle: Option<&'a str>,
+    /// Whether the `workspace` token carries the workspace identifier.
+    pub(crate) workspace_label_has_id: bool,
+    /// Whether the `auto_label` token carries the workspace identifier.
+    pub(crate) auto_label_has_id: bool,
 }
 
 pub(crate) fn space_rows(
@@ -170,6 +176,11 @@ pub(crate) fn space_rows(
         .rows
         .iter()
         .filter_map(|row| {
+            let row_has_id = row.iter().any(|configured| match configured.parts().0 {
+                SpaceSidebarToken::Workspace => context.workspace_label_has_id,
+                SpaceSidebarToken::AutoLabel => context.auto_label_has_id,
+                _ => false,
+            });
             let resolved = row
                 .iter()
                 .filter_map(|configured| {
@@ -191,9 +202,25 @@ pub(crate) fn space_rows(
                             .filter(|(ahead, behind)| *ahead > 0 || *behind > 0)
                             .map(|(ahead, behind)| ResolvedTokenKind::GitStatus { ahead, behind }),
                         SpaceSidebarToken::GitStatus => None,
-                        SpaceSidebarToken::Symbol => context
-                            .symbol
-                            .map(|value| ResolvedTokenKind::Custom(value.to_string())),
+                        SpaceSidebarToken::Symbol => {
+                            if row_has_id {
+                                context
+                                    .symbol
+                                    .map(|value| ResolvedTokenKind::Custom(value.to_string()))
+                            } else {
+                                match context.workspace_handle {
+                                    Some(handle) => Some(ResolvedTokenKind::Custom(
+                                        crate::auto_label::compose_symbol_with_id(
+                                            context.symbol,
+                                            handle,
+                                        ),
+                                    )),
+                                    None => context
+                                        .symbol
+                                        .map(|value| ResolvedTokenKind::Custom(value.to_string())),
+                                }
+                            }
+                        }
                         SpaceSidebarToken::Place => context
                             .place
                             .map(|value| ResolvedTokenKind::Workspace(value.to_string())),
@@ -455,6 +482,9 @@ rows = [[{ token = "$load", rules = [{ lt = 50, dim = true }] }]]
                     app: None,
                     auto_label: None,
                     first_tab_active: true,
+                    workspace_handle: None,
+                    workspace_label_has_id: false,
+                    auto_label_has_id: false,
                 },
             );
             assert_eq!(spaces[0][0].style.dim, (value == "20").then_some(true));
@@ -509,6 +539,9 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     app: None,
                     auto_label: None,
                     first_tab_active: true,
+                    workspace_handle: None,
+                    workspace_label_has_id: false,
+                    auto_label_has_id: false,
                 },
             );
             assert_eq!(rows.len(), count);
@@ -683,6 +716,9 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     app: None,
                     auto_label: None,
                     first_tab_active: true,
+                    workspace_handle: None,
+                    workspace_label_has_id: false,
+                    auto_label_has_id: false,
                 },
             ),
             vec![vec![
@@ -715,6 +751,9 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     app: None,
                     auto_label: None,
                     first_tab_active: true,
+                    workspace_handle: None,
+                    workspace_label_has_id: false,
+                    auto_label_has_id: false,
                 },
             ),
             vec![vec![ResolvedToken::unstyled(ResolvedTokenKind::Custom(
@@ -753,6 +792,9 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     app: None,
                     auto_label: None,
                     first_tab_active: true,
+                    workspace_handle: None,
+                    workspace_label_has_id: false,
+                    auto_label_has_id: false,
                 },
             )
         };
@@ -812,6 +854,9 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
             app,
             auto_label,
             first_tab_active: true,
+            workspace_handle: None,
+            workspace_label_has_id: false,
+            auto_label_has_id: false,
         };
         assert_eq!(
             space_rows(
@@ -900,6 +945,9 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     app: None,
                     auto_label: None,
                     first_tab_active,
+                    workspace_handle: None,
+                    workspace_label_has_id: false,
+                    auto_label_has_id: false,
                 },
             );
             assert_eq!(rows[0][0].style.bold, Some(first_tab_active));

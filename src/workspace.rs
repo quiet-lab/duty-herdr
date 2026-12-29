@@ -215,6 +215,29 @@ pub(crate) fn public_workspace_number(id: &str) -> Option<usize> {
     id.strip_prefix('w').and_then(decode_public_number)
 }
 
+fn canonical_public_handle(handle: &str) -> Option<&str> {
+    (!handle.is_empty()
+        && decode_public_number(handle)
+            .is_some_and(|number| encode_public_number(number) == handle))
+    .then_some(handle)
+}
+
+pub(crate) fn public_workspace_handle(id: &str) -> Option<&str> {
+    canonical_public_handle(id.strip_prefix('w')?)
+}
+
+fn public_child_handle<'a>(workspace_id: &str, id: &'a str, kind: &str) -> Option<&'a str> {
+    canonical_public_handle(id.strip_prefix(workspace_id)?.strip_prefix(kind)?)
+}
+
+pub(crate) fn public_tab_handle<'a>(workspace_id: &str, tab_id: &'a str) -> Option<&'a str> {
+    public_child_handle(workspace_id, tab_id, ":t")
+}
+
+pub(crate) fn public_pane_handle<'a>(workspace_id: &str, pane_id: &'a str) -> Option<&'a str> {
+    public_child_handle(workspace_id, pane_id, ":p")
+}
+
 pub(crate) fn public_pane_id_for_number(workspace_id: &str, pane_number: usize) -> String {
     public_child_id(workspace_id, 'p', pane_number)
 }
@@ -1957,5 +1980,45 @@ mod tests {
         assert_eq!(ws.tabs[2].root_pane, moved_root);
         assert_eq!(ws.tabs[ws.active_tab].root_pane, active_root);
         ws.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn workspace_tab_ids_public_handles_round_trip_readable_base32() {
+        for handle in ["7M", "A", "10", "0", "11"] {
+            let number = decode_public_number(handle).expect("canonical handle");
+            assert_eq!(encode_public_number(number), handle);
+        }
+        assert_eq!(public_workspace_number("w7M"), Some(244));
+        assert_eq!(public_workspace_number("w0"), Some(32));
+        assert_eq!(public_workspace_number("w11"), Some(33));
+        for noncanonical in ["", "ws_1", "w7M:tA", "w_1", "w7m"] {
+            assert_eq!(
+                public_workspace_number(noncanonical),
+                None,
+                "{noncanonical}"
+            );
+        }
+        for invalid in ["I", "L", "O", "U", "low", "t1"] {
+            assert_eq!(decode_public_number(invalid), None, "{invalid}");
+        }
+        for (id, handle) in [("w7M", "7M"), ("w0", "0"), ("w11", "11")] {
+            assert_eq!(public_workspace_handle(id), Some(handle), "{id}");
+        }
+        for noncanonical in ["", "w", "ws_1", "myws", "w7M:tA", "w_1"] {
+            assert_eq!(
+                public_workspace_handle(noncanonical),
+                None,
+                "{noncanonical}"
+            );
+        }
+        assert_eq!(public_tab_handle("w7M", "w7M:tA"), Some("A"));
+        assert_eq!(public_tab_handle("w7M", "w7M:t"), None);
+        assert_eq!(public_tab_handle("w7M", "w7M:tI"), None);
+        assert_eq!(public_tab_handle("myws", "myws:t1"), Some("1"));
+        assert_eq!(public_tab_handle("w7M", "myws:t1"), None);
+        assert_eq!(public_pane_handle("w7M", "w7M:p10"), Some("10"));
+        assert_eq!(public_pane_handle("w7M", "w7M:p"), None);
+        assert_eq!(public_pane_handle("w7M", "w7M:pI"), None);
+        assert_eq!(public_pane_handle("w7M", "w0:p10"), None);
     }
 }

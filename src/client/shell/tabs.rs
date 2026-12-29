@@ -431,7 +431,7 @@ fn tab_label<'a>(
     tab_index: usize,
     tab: &ClientShellTab,
 ) -> std::borrow::Cow<'a, str> {
-    let label = labeled.tab_label(tab_index);
+    let label = labeled.tab_bar_label(tab_index);
     if tab.zoomed {
         std::borrow::Cow::Owned(format!("{label} Z"))
     } else {

@@ -1029,12 +1029,16 @@ pub(in crate::client::shell) fn workspace_rows(
         &workspace.label
     };
     let facts = labeled.workspace_facts(workspace_index);
-    let auto_label = labeled.workspace_auto_label(workspace_index);
+    let workspace_handle = labeled.workspace_handle(workspace_index);
+    let (workspace_label, workspace_label_has_id) =
+        labeled.space_workspace_label(workspace_index, fallback);
+    let auto_label = labeled.space_auto_label(workspace_index);
+    let auto_label_has_id = workspace_handle.is_some() && auto_label.is_some();
     let token_values = workspace.tokens.iter().cloned().collect::<HashMap<_, _>>();
     let mut rows = crate::ui::sidebar_space_rows(
         config,
         crate::ui::SpaceTokenContext {
-            workspace: &labeled.workspace_label(workspace_index, fallback),
+            workspace: &workspace_label,
             branch: workspace.branch.as_deref(),
             state_text: status_text(status),
             ahead_behind: workspace.git_ahead_behind,
@@ -1045,13 +1049,16 @@ pub(in crate::client::shell) fn workspace_rows(
             app: facts.app,
             auto_label: auto_label.as_deref(),
             first_tab_active: labeled.active_later_tab(workspace_index).is_none(),
+            workspace_handle,
+            workspace_label_has_id,
+            auto_label_has_id,
         },
     );
     let tab_row = labeled
         .active_later_tab(workspace_index)
         .filter(|&tab_index| super::labels::tab_has_facts(&labeled.snapshot.tabs[tab_index]))
         .and_then(|tab_index| {
-            let text = labeled.tab_label(tab_index).into_owned();
+            let text = labeled.space_tab_label(tab_index).into_owned();
             let style = crate::ui::sidebar_space_tab_row_style(config, &text, &token_values)?;
             let index = rows.len().min(1);
             rows.insert(
