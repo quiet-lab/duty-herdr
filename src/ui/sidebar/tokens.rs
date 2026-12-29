@@ -158,10 +158,10 @@ pub(crate) struct SpaceTokenContext<'a> {
     pub(crate) place: Option<&'a str>,
     pub(crate) app: Option<&'a str>,
     pub(crate) auto_label: Option<&'a str>,
-    /// Whether the first tab, which the workspace row describes, is active.
+    /// Whether the tab shown in the workspace row is active.
     pub(crate) first_tab_active: bool,
-    /// Canonical workspace handle for the `symbol` token, without `w`.
-    pub(crate) workspace_handle: Option<&'a str>,
+    /// Identifier of the workspace row for the `symbol` token (`7M`, `7M:2`, `7M:2:3`).
+    pub(crate) row_id: Option<&'a str>,
     /// Whether the `workspace` token carries the workspace identifier.
     pub(crate) workspace_label_has_id: bool,
     /// Whether the `auto_label` token carries the workspace identifier.
@@ -208,7 +208,7 @@ pub(crate) fn space_rows(
                                     .symbol
                                     .map(|value| ResolvedTokenKind::Custom(value.to_string()))
                             } else {
-                                match context.workspace_handle {
+                                match context.row_id {
                                     Some(handle) => Some(ResolvedTokenKind::Custom(
                                         crate::auto_label::compose_symbol_with_id(
                                             context.symbol,
@@ -256,7 +256,7 @@ pub(crate) fn space_rows(
         .collect()
 }
 
-/// Space tokens that describe the first tab of the workspace.
+/// Space tokens that describe the tab shown in the workspace row.
 fn first_tab_token(token: &SpaceSidebarToken) -> bool {
     matches!(
         token,
@@ -265,29 +265,6 @@ fn first_tab_token(token: &SpaceSidebarToken) -> bool {
             | SpaceSidebarToken::App
             | SpaceSidebarToken::AutoLabel
     )
-}
-
-/// Style of the row of an active tab other than the first one: the style of
-/// the first configured workspace-label token of the first row, evaluated for
-/// `label` as an active tab. `None` when a rule hides it.
-pub(crate) fn space_tab_row_style(
-    config: &SpacesSidebarConfig,
-    label: &str,
-    tokens: &std::collections::HashMap<String, String>,
-) -> Option<SidebarTokenStyle> {
-    let Some(configured) = config.rows.first().and_then(|row| {
-        row.iter().find(|configured| {
-            matches!(
-                configured.parts().0,
-                SpaceSidebarToken::Workspace
-                    | SpaceSidebarToken::Place
-                    | SpaceSidebarToken::AutoLabel
-            )
-        })
-    }) else {
-        return Some(SidebarTokenStyle::default());
-    };
-    configured.style_for_value(label, ColorTokens::new(tokens), Some(true))
 }
 
 pub(crate) fn separator(previous: &ResolvedToken, current: &ResolvedToken) -> &'static str {
@@ -482,7 +459,7 @@ rows = [[{ token = "$load", rules = [{ lt = 50, dim = true }] }]]
                     app: None,
                     auto_label: None,
                     first_tab_active: true,
-                    workspace_handle: None,
+                    row_id: None,
                     workspace_label_has_id: false,
                     auto_label_has_id: false,
                 },
@@ -539,7 +516,7 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     app: None,
                     auto_label: None,
                     first_tab_active: true,
-                    workspace_handle: None,
+                    row_id: None,
                     workspace_label_has_id: false,
                     auto_label_has_id: false,
                 },
@@ -716,7 +693,7 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     app: None,
                     auto_label: None,
                     first_tab_active: true,
-                    workspace_handle: None,
+                    row_id: None,
                     workspace_label_has_id: false,
                     auto_label_has_id: false,
                 },
@@ -751,7 +728,7 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     app: None,
                     auto_label: None,
                     first_tab_active: true,
-                    workspace_handle: None,
+                    row_id: None,
                     workspace_label_has_id: false,
                     auto_label_has_id: false,
                 },
@@ -792,7 +769,7 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     app: None,
                     auto_label: None,
                     first_tab_active: true,
-                    workspace_handle: None,
+                    row_id: None,
                     workspace_label_has_id: false,
                     auto_label_has_id: false,
                 },
@@ -854,7 +831,7 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
             app,
             auto_label,
             first_tab_active: true,
-            workspace_handle: None,
+            row_id: None,
             workspace_label_has_id: false,
             auto_label_has_id: false,
         };
@@ -925,7 +902,7 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
             // Tokens that show no tab never match `active`.
             assert_eq!(workspace.style.bold, None);
         }
-        // In spaces the workspace row describes the first tab.
+        // In spaces the workspace row tokens follow the row's tab-active flag.
         let spaces: SpacesSidebarConfig = toml::from_str(
             r#"rows = [[{ token = "workspace", rules = [{ active = true, bold = true }, { active = false, bold = false }] }, { token = "branch", rules = [{ active = true, bold = true }, { active = false, bold = false }] }]]"#,
         )
@@ -945,7 +922,7 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
                     app: None,
                     auto_label: None,
                     first_tab_active,
-                    workspace_handle: None,
+                    row_id: None,
                     workspace_label_has_id: false,
                     auto_label_has_id: false,
                 },
@@ -953,14 +930,6 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
             assert_eq!(rows[0][0].style.bold, Some(first_tab_active));
             assert_eq!(rows[0][1].style.bold, None);
         }
-        // The row of an active later tab matches `active = true`; `hide` hides it.
-        let style = space_tab_row_style(&spaces, "notes", &entry.tokens).unwrap();
-        assert_eq!(style.bold, Some(true));
-        let hidden: SpacesSidebarConfig = toml::from_str(
-            r#"rows = [[{ token = "auto_label", rules = [{ active = true, hide = true }] }]]"#,
-        )
-        .unwrap();
-        assert_eq!(space_tab_row_style(&hidden, "notes", &entry.tokens), None);
     }
 
     #[test]

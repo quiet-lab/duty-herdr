@@ -117,7 +117,7 @@ rows = [["place", "app"], ["auto_label"]]
 }
 
 #[test]
-fn active_later_tab_adds_branch_row_under_workspace_and_keeps_hits_aligned() {
+fn active_tab_shares_single_workspace_row_and_keeps_hits_aligned() {
     let config = Config::default();
     let (state, rows) = compose_text(&config, with_second_tab(labelled_snapshot(), false));
     assert!(!rows.iter().any(|row| row.contains("└ ")));
@@ -127,31 +127,47 @@ fn active_later_tab_adds_branch_row_under_workspace_and_keeps_hits_aligned() {
     let (mut state, rows) = compose_text(&config, with_second_tab(labelled_snapshot(), true));
     let block = state.hits.workspaces[0].rect;
     assert_eq!(block.y, single.y);
-    assert_eq!(block.height, single.height + 1);
+    assert_eq!(block.height, single.height);
     let sidebar = |row: u16| -> String {
         rows[usize::from(row)]
             .chars()
             .take(usize::from(block.width))
             .collect()
     };
-    assert!(sidebar(block.y).contains("@ herdr · nvim"));
-    let tab_row = sidebar(block.y + 1);
-    assert!(tab_row.contains("└ @ notes · htop"), "{tab_row}");
-    assert!(sidebar(block.y + 2).contains("main"));
+    assert!(
+        sidebar(block.y).contains("@ notes · htop"),
+        "{}",
+        sidebar(block.y)
+    );
+    assert!(!rows.iter().any(|row| row.contains("└ @")));
+    assert!(
+        sidebar(block.y + 1).contains("main"),
+        "{}",
+        sidebar(block.y + 1)
+    );
 
-    // A click on the tab row belongs to the workspace block.
-    let click = |kind| {
+    // A click on any configured row of the block focuses the workspace.
+    let click = |kind, row| {
         RawInputEvent::Mouse(crossterm::event::MouseEvent {
             kind,
             column: 8,
-            row: block.y + 1,
+            row,
             modifiers: KeyModifiers::empty(),
         })
     };
-    state.handle_raw_events(vec![click(MouseEventKind::Down(MouseButton::Left))]);
-    let up = state.handle_raw_events(vec![click(MouseEventKind::Up(MouseButton::Left))]);
+    state.handle_raw_events(vec![click(
+        MouseEventKind::Down(MouseButton::Left),
+        block.y + 1,
+    )]);
+    let up = state.handle_raw_events(vec![click(
+        MouseEventKind::Up(MouseButton::Left),
+        block.y + 1,
+    )]);
     let [ClientShellAction::Endpoint { request, .. }] = &up.actions[..] else {
-        panic!("tab row click should focus the workspace: {:?}", up.actions);
+        panic!(
+            "workspace row click should focus the workspace: {:?}",
+            up.actions
+        );
     };
     assert!(matches!(
         &request.method,
@@ -160,17 +176,28 @@ fn active_later_tab_adds_branch_row_under_workspace_and_keeps_hits_aligned() {
 }
 
 #[test]
-fn tab_row_shows_manual_tab_label_only_while_its_agent_lives() {
+fn active_tab_manual_label_in_workspace_row_needs_live_agent_in_that_tab() {
     let mut projected = with_second_tab(labelled_snapshot(), true);
     projected.tabs[1].label = "review".into();
     projected.tabs[1].custom_label = true;
     let config = Config::default();
-    let (_, rows) = compose_text(&config, projected.clone());
-    assert!(line_with(&rows, "└ ").contains("@ notes · htop"));
+    let (single_state, _) = compose_text(&config, with_second_tab(labelled_snapshot(), false));
+    let single_height = single_state.hits.workspaces[0].rect.height;
+    let (state, rows) = compose_text(&config, projected.clone());
+    let block = state.hits.workspaces[0].rect;
+    assert_eq!(block.height, single_height);
+    let first_row = &rows[usize::from(block.y)];
+    assert!(first_row.contains("@ notes · htop"), "{first_row}");
+    assert!(!first_row.contains("review"), "{first_row}");
+    assert!(!first_row.contains("mine"), "{first_row}");
 
     projected.tabs[1].agent_label = Some("opus".into());
-    let (_, rows) = compose_text(&config, projected);
-    assert!(line_with(&rows, "└ ").contains("review"));
+    let (state, rows) = compose_text(&config, projected);
+    let block = state.hits.workspaces[0].rect;
+    assert_eq!(block.height, single_height);
+    let first_row = &rows[usize::from(block.y)];
+    assert!(first_row.contains("review"), "{first_row}");
+    assert!(!first_row.contains("@ notes"), "{first_row}");
 }
 
 #[test]
@@ -361,8 +388,12 @@ fn snapshot_labels_index_matches_scanning_the_snapshot() {
     for workspace in 0..projected.workspaces.len() {
         assert_eq!(indexed.tab_count(workspace), scanned.tab_count(workspace));
         assert_eq!(
-            indexed.active_later_tab(workspace),
-            scanned.active_later_tab(workspace)
+            indexed.space_row_identifier(workspace),
+            scanned.space_row_identifier(workspace)
+        );
+        assert_eq!(
+            indexed.space_workspace_label(workspace, "x"),
+            scanned.space_workspace_label(workspace, "x")
         );
         assert_eq!(
             indexed.workspace_facts(workspace),
@@ -376,7 +407,7 @@ fn snapshot_labels_index_matches_scanning_the_snapshot() {
     for tab in 0..projected.tabs.len() {
         assert_eq!(indexed.tab_label(tab), scanned.tab_label(tab));
     }
-    assert_eq!(indexed.active_later_tab(0), Some(1));
+    assert_eq!(indexed.space_row_identifier(0).as_deref(), None);
     assert_eq!(indexed.tab_label(1), "@ notes · htop");
     assert_eq!(indexed.workspace_label(1, "x"), "mine");
     assert_eq!(indexed.tab_label(2), "% herdr · opus");
@@ -393,12 +424,27 @@ fn snapshot_labels_index_matches_scanning_the_snapshot() {
 
 #[test]
 fn server_without_label_facts_keeps_existing_labels() {
-    let mut projected = with_second_tab(snapshot(), true);
-    projected.tabs[1].place = None;
-    projected.tabs[1].foreground_process = None;
+    // Single tab without facts keeps the workspace fallback verbatim.
+    let mut single = snapshot();
+    single.tabs[0].place = None;
+    single.tabs[0].foreground_process = None;
     let config = Config::default();
-    let (_, rows) = compose_text(&config, projected);
+    let (_, rows) = compose_text(&config, single);
     line_with(&rows, "client-shell");
+    assert!(!rows.iter().any(|row| row.contains("└ ")));
+
+    // Multiple tabs without facts on the active tab keep its verbatim label.
+    let mut multi = with_second_tab(snapshot(), true);
+    multi.tabs[1].place = None;
+    multi.tabs[1].foreground_process = None;
+    multi.tabs[1].label = "legacy-tab".into();
+    let (state, rows) = compose_text(&config, multi);
+    let block = state.hits.workspaces[0].rect;
+    assert!(
+        rows[usize::from(block.y)].contains("legacy-tab"),
+        "{}",
+        rows[usize::from(block.y)]
+    );
     assert!(!rows.iter().any(|row| row.contains("└ ")));
 }
 
@@ -670,7 +716,7 @@ fn workspace_tab_ids_encoded_handles_round_trip_without_renumbering() {
 
     let config = Config::default();
     let (_, rows) = compose_text(&config, projected);
-    wti_line_with(&rows, "🦄 0 herdr · pi");
+    wti_line_with(&rows, "🦄 0:A:10 herdr · pi");
     wti_line_with(&rows, "% 11 notes · htop");
     wti_line_with(&rows, "🦄 0:A:10 herdr · pi");
 }
@@ -894,7 +940,7 @@ fn workspace_tab_ids_spaces_symbol_and_workspace_tokens_show_id_once() {
 }
 
 #[test]
-fn workspace_tab_ids_spaces_active_later_tab_uses_pair_without_pane() {
+fn workspace_tab_ids_spaces_active_tab_row_uses_active_tab_pair_and_pane() {
     let mut projected = wti_canonical_snapshot();
     let tab_id = wti_add_tab(&mut projected, 0, "2", "2", "notes", "htop", true);
     projected
@@ -905,11 +951,37 @@ fn workspace_tab_ids_spaces_active_later_tab_uses_pair_without_pane() {
         .push(wti_canonical_pane("w7M", &tab_id, "4", false));
     projected.focused_pane_id = Some("w7M:p3".into());
     let config = Config::default();
-    let (_, rows) = compose_text(&config, projected);
-    wti_line_with(&rows, "🦄 7M herdr · pi");
-    let tab_row = wti_line_with(&rows, "└ ");
-    assert!(wti_contains(tab_row, "🦄 7M:2 notes · htop"), "{tab_row}");
-    assert!(!tab_row.contains("7M:2:3"), "{tab_row}");
+    let token_rows = wti_space_token_rows(&projected, r#"[["state_icon", "workspace"]]"#, 0);
+    assert_eq!(token_rows[0].last().unwrap().1, "🦄 7M:2:3 notes · htop");
+    let (state, rows) = compose_text(&config, projected.clone());
+    let block = state.hits.workspaces[0].rect;
+    assert_eq!(block.height, 2); // default 2 non-empty rows, no extra tab row
+    assert!(wti_contains(&rows[usize::from(block.y)], "7M:2:3"));
+    assert!(
+        !rows.iter().any(|row| wti_contains(row, "🦄 7M herdr · pi")),
+        "{rows:#?}"
+    );
+
+    // Without a known focused pane in the background workspace the row keeps `<ws>:<tab>`.
+    let mut background = projected.clone();
+    let mut other_ws = background.workspaces[0].clone();
+    other_ws.workspace_id = "w1".into();
+    other_ws.active_tab_id = "w1:t1".into();
+    other_ws.focused = true;
+    background.workspaces.push(other_ws);
+    let mut other_tab = wti_canonical_tab("w1", "1", "1", "other", "zsh");
+    other_tab.tab_id = "w1:t1".into();
+    background.tabs.push(other_tab);
+    background.workspaces[0].focused = false;
+    background.focused_workspace_id = Some("w1".into());
+    background.focused_tab_id = Some("w1:t1".into());
+    background.focused_pane_id = Some("w1:p1".into());
+    let (_, rows) = compose_text(&config, background);
+    assert!(wti_line_with(&rows, "7M:2").contains("notes"), "{rows:#?}");
+    assert!(
+        !rows.iter().any(|row| wti_contains(row, "7M:2:3")),
+        "{rows:#?}"
+    );
 }
 
 #[test]
@@ -1107,11 +1179,11 @@ fn workspace_tab_ids_snapshot_cache_matches_scanning_and_invalidates() {
     let scanned = wti_workspace_texts(&projected, None);
     assert_eq!(indexed, scanned);
     assert!(
-        indexed.iter().any(|text| text == "🦄 7M herdr · pi"),
+        indexed.iter().any(|text| text == "🦄 7M:2 notes · htop"),
         "{indexed:?}"
     );
     assert!(
-        indexed.iter().any(|text| text == "🦄 7M:2 notes · htop"),
+        !indexed.iter().any(|text| text == "🦄 7M herdr · pi"),
         "{indexed:?}"
     );
 
@@ -1187,4 +1259,231 @@ fn workspace_tab_ids_navigator_keeps_legacy_labels() {
     assert!(found
         .iter()
         .any(|row| row.detail.starts_with("🦄 herdr · pi / 🦄 notes · htop / ")));
+}
+
+fn wti_multi_tab_snapshot(active_handle: &str) -> ClientShellSnapshot {
+    let mut projected = wti_canonical_snapshot();
+    wti_add_tab(&mut projected, 0, "2", "2", "notes", "htop", false);
+    wti_add_tab(&mut projected, 0, "A", "A", "docs", "bash", false);
+    let active_id = format!("w7M:t{active_handle}");
+    projected.workspaces[0].active_tab_id = active_id.clone();
+    for tab in &mut projected.tabs {
+        tab.focused = tab.tab_id == active_id;
+    }
+    projected.focused_tab_id = Some(active_id);
+    projected
+}
+
+fn wti_workspace_row_texts(
+    snapshot: &ClientShellSnapshot,
+    labels: Option<&super::super::labels::SnapshotLabels>,
+) -> Vec<Vec<String>> {
+    let config = ClientShellConfig::from_config(&Config::default());
+    let labeled = super::super::labels::LabeledSnapshot::new(snapshot, labels);
+    let resolved =
+        super::super::sidebar::workspace_rows(labeled, 0, AgentStatus::Idle, false, &config.spaces);
+    assert!(resolved.rows.len() <= 2, "{:?}", resolved.rows);
+    resolved
+        .rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .filter_map(|token| match token.kind {
+                    crate::ui::ResolvedTokenKind::Workspace(text)
+                    | crate::ui::ResolvedTokenKind::Custom(text)
+                    | crate::ui::ResolvedTokenKind::Agent(text)
+                    | crate::ui::ResolvedTokenKind::Branch(text) => Some(text),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn space_row_multi_tab_active_first_second_and_switching() {
+    let second_active = wti_multi_tab_snapshot("2");
+    let rows = wti_space_token_rows(&second_active, r#"[["state_icon", "workspace"]]"#, 0);
+    let first_row_text = rows[0]
+        .iter()
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        wti_contains(&first_row_text, "🦄 7M:2 notes · htop"),
+        "{first_row_text}"
+    );
+    assert_eq!(
+        first_row_text.matches("7M:2").count(),
+        1,
+        "{first_row_text}"
+    );
+    assert!(!wti_contains(&first_row_text, "herdr · pi"));
+
+    // Block height and following workspace position do not depend on tab count.
+    let config = Config::default();
+    let (one_state, _) = compose_text(&config, wti_canonical_snapshot());
+    let (mut state, all_rows) = compose_text(&config, second_active.clone());
+    let block = state.hits.workspaces[0].rect;
+    assert_eq!(block.height, one_state.hits.workspaces[0].rect.height);
+    assert!(wti_contains(
+        &all_rows[usize::from(block.y)],
+        "🦄 7M:2 notes · htop"
+    ));
+
+    // Switching active tab updates the same single row.
+    let switched = wti_multi_tab_snapshot("1");
+    let switched_rows = wti_space_token_rows(&switched, r#"[["state_icon", "workspace"]]"#, 0);
+    let text = switched_rows[0]
+        .iter()
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(wti_contains(&text, "🦄 7M:1 herdr · pi"), "{text}");
+    assert!(!text.contains("7M:2"));
+
+    // Encoded tab handle is preserved verbatim.
+    let encoded = wti_multi_tab_snapshot("A");
+    let encoded_rows = wti_space_token_rows(&encoded, r#"[["state_icon", "workspace"]]"#, 0);
+    let text = encoded_rows[0]
+        .iter()
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(wti_contains(&text, "🦄 7M:A docs · bash"), "{text}");
+    let _ = &mut state;
+
+    // Index cache and scanning path agree.
+    let labels = super::super::labels::SnapshotLabels::new(&second_active);
+    assert_eq!(
+        wti_workspace_row_texts(&second_active, Some(&labels)),
+        wti_workspace_row_texts(&second_active, None)
+    );
+}
+
+#[test]
+fn space_row_manual_labels_follow_active_tab_rules() {
+    // Active tab manual label with live agent wins over workspace manual label.
+    let mut projected = wti_multi_tab_snapshot("2");
+    projected.workspaces[0].label = "main".into();
+    projected.workspaces[0].custom_label = true;
+    projected.tabs[0].agent_label = Some("pi".into());
+    let tab2 = projected
+        .tabs
+        .iter_mut()
+        .find(|t| t.tab_id == "w7M:t2")
+        .unwrap();
+    tab2.label = "review".into();
+    tab2.custom_label = true;
+    tab2.agent_label = Some("opus".into());
+    let values = wti_space_token_rows(&projected, r#"[["workspace"]]"#, 0);
+    assert_eq!(values[0][0].1, "7M:2 review");
+
+    // Active tab manual label without an agent falls back to its auto label.
+    let mut no_agent = projected.clone();
+    no_agent
+        .tabs
+        .iter_mut()
+        .find(|t| t.tab_id == "w7M:t2")
+        .unwrap()
+        .agent_label = None;
+    let values = wti_space_token_rows(&no_agent, r#"[["workspace"]]"#, 0);
+    assert_eq!(values[0][0].1, "🦄 7M:2 notes · htop");
+
+    // One tab keeps the workspace manual label even when tab has another manual label.
+    let mut single = wti_canonical_snapshot();
+    single.workspaces[0].label = "wsname".into();
+    single.workspaces[0].custom_label = true;
+    single.tabs[0].label = "tabname".into();
+    single.tabs[0].custom_label = true;
+    single.tabs[0].agent_label = Some("pi".into());
+    let values = wti_space_token_rows(&single, r#"[["workspace"]]"#, 0);
+    assert_eq!(values[0][0].1, "7M wsname");
+}
+
+#[test]
+fn space_row_pane_identifier_and_background_rules() {
+    // Two panes and known focused pane on single tab: <ws>:<tab>:<pane> with tab handle 1.
+    let mut single = wti_canonical_snapshot();
+    single
+        .panes
+        .push(wti_canonical_pane("w7M", "w7M:t1", "3", true));
+    single.focused_pane_id = Some("w7M:p3".into());
+    let values = wti_space_token_rows(&single, r#"[["workspace"]]"#, 0);
+    assert_eq!(values[0][0].1, "🦄 7M:1:3 herdr · pi");
+
+    // Unknown focused pane on single tab keeps <ws>.
+    single.focused_pane_id = None;
+    let values = wti_space_token_rows(&single, r#"[["workspace"]]"#, 0);
+    assert_eq!(values[0][0].1, "🦄 7M herdr · pi");
+
+    // Single pane on active tab does not add pane component.
+    let mut two = wti_multi_tab_snapshot("2");
+    two.focused_pane_id = Some("w7M:p1".into()); // pane belongs to t1, not t2
+    let values = wti_space_token_rows(&two, r#"[["workspace"]]"#, 0);
+    assert_eq!(values[0][0].1, "🦄 7M:2 notes · htop");
+
+    // Encoded pane handle is preserved without conversion.
+    let tab2_pane = wti_canonical_pane("w7M", "w7M:t2", "A", true);
+    two.panes.push(tab2_pane);
+    two.panes
+        .push(wti_canonical_pane("w7M", "w7M:t2", "B", false));
+    two.focused_pane_id = Some("w7M:pA".into());
+    let values = wti_space_token_rows(&two, r#"[["workspace"]]"#, 0);
+    assert_eq!(values[0][0].1, "🦄 7M:2:A notes · htop");
+
+    // Non-canonical focused pane handle drops only pane component.
+    let mut noncanon_pane = wti_multi_tab_snapshot("2");
+    let mut p_extra = wti_canonical_pane("w7M", "w7M:t2", "B", false);
+    p_extra.pane_id = "pane_x".into();
+    noncanon_pane.panes.push(p_extra);
+    let mut p_focus = wti_canonical_pane("w7M", "w7M:t2", "C", true);
+    p_focus.pane_id = "pane_focus".into();
+    noncanon_pane.panes.push(p_focus);
+    noncanon_pane.focused_pane_id = Some("pane_focus".into());
+    let values = wti_space_token_rows(&noncanon_pane, r#"[["workspace"]]"#, 0);
+    assert_eq!(values[0][0].1, "🦄 7M:2 notes · htop");
+}
+
+#[test]
+fn space_row_noncanonical_and_old_server_fallbacks_use_active_tab() {
+    // Non-canonical tab IDs under canonical workspace: active tab label without added ID.
+    let mut projected = wti_multi_tab_snapshot("2");
+    projected.tabs[1].tab_id = "tab_2".into();
+    projected.workspaces[0].active_tab_id = "tab_2".into();
+    let values = wti_space_token_rows(&projected, r#"[["workspace"]]"#, 0);
+    assert_eq!(values[0][0].1, "🦄 notes · htop");
+
+    // Old server without facts on active tab: verbatim fallback label of active tab.
+    let mut old = wti_multi_tab_snapshot("2");
+    old.tabs[1].place = None;
+    old.tabs[1].agent_label = None;
+    old.tabs[1].foreground_process = None;
+    old.tabs[1].label = "legacy-tab".into();
+    let values = wti_space_token_rows(&old, r#"[["workspace"]]"#, 0);
+    assert_eq!(values[0][0].1, "legacy-tab");
+    let (state, rows) = compose_text(&Config::default(), old);
+    let block = state.hits.workspaces[0].rect;
+    assert!(rows[usize::from(block.y)].contains("legacy-tab"));
+}
+
+#[test]
+fn space_row_tokens_symbol_place_app_auto_label_use_active_tab() {
+    let projected = wti_multi_tab_snapshot("2");
+    // Symbol alone on row carries pair; place/app come from active tab.
+    let rows = wti_space_token_rows(
+        &projected,
+        r#"[["symbol", "place", "app"], ["auto_label"]]"#,
+        0,
+    );
+    let flat: Vec<_> = rows.into_iter().flatten().map(|(_, v)| v).collect();
+    assert_eq!(
+        flat,
+        vec!["🦄 7M:2", "notes", "htop", "🦄 7M:2 notes · htop"]
+    );
+
+    // Symbol does not repeat ID when workspace or auto_label already shows it.
+    let rows = wti_space_token_rows(&projected, r#"[["symbol", "workspace"]]"#, 0);
+    let flat: Vec<_> = rows.into_iter().flatten().map(|(_, v)| v).collect();
+    assert_eq!(flat, vec!["🦄", "🦄 7M:2 notes · htop"]);
 }

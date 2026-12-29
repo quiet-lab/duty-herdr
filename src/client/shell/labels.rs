@@ -66,6 +66,69 @@ pub(crate) fn tab_token_shown(tab: &ClientShellTab, workspace_tab_count: usize) 
     tab.custom_label || workspace_tab_count > 1
 }
 
+fn space_target_tab(tabs: &WorkspaceTabs) -> Option<usize> {
+    if tabs.count < 2 {
+        tabs.first
+    } else {
+        tabs.active_later.or(tabs.first)
+    }
+}
+
+fn space_row_id(
+    workspace_handle: Option<&str>,
+    tab_handle: Option<&str>,
+    pane_handle: Option<&str>,
+    tab_count: usize,
+) -> Option<String> {
+    if let (Some(workspace), Some(tab), Some(pane)) = (workspace_handle, tab_handle, pane_handle) {
+        return Some(format!("{workspace}:{tab}:{pane}"));
+    }
+    if tab_count < 2 {
+        workspace_handle.map(str::to_owned)
+    } else {
+        workspace_handle
+            .zip(tab_handle)
+            .map(|(workspace, tab)| format!("{workspace}:{tab}"))
+    }
+}
+
+fn space_auto_label_text(
+    auto: Option<&str>,
+    symbol: Option<&str>,
+    row_id: Option<&str>,
+) -> Option<String> {
+    let auto = auto?;
+    Some(match row_id {
+        Some(id) => compose_label_with_id(auto, symbol, id),
+        None => auto.to_owned(),
+    })
+}
+
+fn scan_focused_pane_handle<'a>(
+    snapshot: &'a ClientShellSnapshot,
+    tab: &'a ClientShellTab,
+) -> Option<&'a str> {
+    if snapshot.focused_tab_id.as_deref() != Some(tab.tab_id.as_str()) {
+        return None;
+    }
+    let focused = snapshot.focused_pane_id.as_deref()?;
+    let mut count = 0;
+    let mut found = false;
+    for pane in &snapshot.panes {
+        if pane.tab_id == tab.tab_id {
+            count += 1;
+            if pane.pane_id == focused {
+                found = true;
+            }
+        }
+    }
+    if count > 1 && found {
+        crate::workspace::public_pane_handle(&tab.workspace_id, focused)
+    } else {
+        None
+    }
+}
+
 fn tab_pair_id(workspace_handle: Option<&str>, tab: &ClientShellTab) -> Option<String> {
     let workspace_handle = workspace_handle?;
     let tab_handle = crate::workspace::public_tab_handle(&tab.workspace_id, &tab.tab_id)?;
@@ -140,13 +203,13 @@ pub(crate) struct SnapshotLabels {
     /// label with the workspace identifier, `None` means the base label.
     workspace_space_labels: Vec<Option<String>>,
     /// Parallel to `ClientShellSnapshot::workspaces`: ready Spaces
-    /// `auto_label` with the workspace identifier, `None` means the base label.
+    /// `auto_label` of the row's tab with its identifier when applicable.
     workspace_space_auto_labels: Vec<Option<String>>,
+    /// Parallel to `ClientShellSnapshot::workspaces`: identifier of the
+    /// Spaces row (`7M`, `7M:2` or `7M:2:3`), `None` when no ID is shown.
+    workspace_row_ids: Vec<Option<String>>,
     /// Parallel to `ClientShellSnapshot::workspaces`: canonical public handle.
     workspace_handles: Vec<Option<String>>,
-    /// Parallel to `ClientShellSnapshot::tabs`: ready Spaces tab-row label
-    /// with the workspace/tab pair and no pane, `None` means the base label.
-    tab_space_labels: Vec<Option<String>>,
     /// Parallel to `ClientShellSnapshot::tabs`: ready tab bar label with the
     /// workspace/tab pair and the focused pane when applicable.
     tab_bar_labels: Vec<Option<String>>,
@@ -188,7 +251,7 @@ impl SnapshotLabels {
 
         let mut workspaces = vec![WorkspaceTabs::default(); snapshot.workspaces.len()];
         let mut tab_auto_labels = Vec::with_capacity(snapshot.tabs.len());
-        let mut tab_space_labels = Vec::with_capacity(snapshot.tabs.len());
+        let mut tab_pane_handles = Vec::with_capacity(snapshot.tabs.len());
         let mut tab_bar_labels = Vec::with_capacity(snapshot.tabs.len());
         for (index, tab) in snapshot.tabs.iter().enumerate() {
             let workspace_index_for_tab = workspace_index.get(tab.workspace_id.as_str()).copied();
@@ -207,13 +270,6 @@ impl SnapshotLabels {
             );
             let manual = tab.custom_label.then_some(tab.label.as_str());
             let agent_alive = tab_has_agent(tab);
-            tab_space_labels.push(target_label(
-                manual,
-                agent_alive,
-                auto.as_deref(),
-                symbol,
-                pair.as_deref(),
-            ));
             let pane_handle = if focused_pane_tab == Some(index)
                 && snapshot.focused_tab_id.as_deref() == Some(tab.tab_id.as_str())
                 && tab_pane_counts.get(index).copied().unwrap_or(0) > 1
@@ -223,6 +279,7 @@ impl SnapshotLabels {
             } else {
                 None
             };
+            tab_pane_handles.push(pane_handle);
             let bar_id = tab_bar_id_with_pane(pair, pane_handle);
             tab_bar_labels.push(target_label(
                 manual,
@@ -234,23 +291,41 @@ impl SnapshotLabels {
             tab_auto_labels.push(auto);
         }
 
+        let workspace_row_ids = workspaces
+            .iter()
+            .enumerate()
+            .map(|(index, tabs)| {
+                let workspace_handle = workspace_handles
+                    .get(index)
+                    .and_then(|handle| handle.as_deref());
+                let target = space_target_tab(tabs);
+                let tab_handle = target
+                    .and_then(|tab_index| snapshot.tabs.get(tab_index))
+                    .and_then(|tab| {
+                        crate::workspace::public_tab_handle(&tab.workspace_id, &tab.tab_id)
+                    });
+                let pane_handle = target
+                    .and_then(|tab_index| tab_pane_handles.get(tab_index))
+                    .copied()
+                    .flatten();
+                space_row_id(workspace_handle, tab_handle, pane_handle, tabs.count)
+            })
+            .collect::<Vec<_>>();
         let workspace_space_auto_labels = snapshot
             .workspaces
             .iter()
             .enumerate()
             .map(|(index, workspace)| {
-                let handle = workspace_handles
-                    .get(index)
-                    .and_then(|handle| handle.as_deref())?;
-                let auto = workspaces[index]
-                    .first
+                let tabs = workspaces[index];
+                let target = space_target_tab(&tabs);
+                let auto = target
                     .and_then(|tab_index| tab_auto_labels.get(tab_index))
-                    .and_then(|label| label.as_deref())?;
-                Some(compose_label_with_id(
+                    .and_then(|label| label.as_deref());
+                space_auto_label_text(
                     auto,
                     workspace_symbol(workspace),
-                    handle,
-                ))
+                    workspace_row_ids.get(index).and_then(|id| id.as_deref()),
+                )
             })
             .collect::<Vec<_>>();
         let workspace_space_labels = snapshot
@@ -258,23 +333,24 @@ impl SnapshotLabels {
             .iter()
             .enumerate()
             .map(|(index, workspace)| {
-                let first = workspaces[index].first;
-                let manual = workspace.custom_label.then_some(workspace.label.as_str());
-                let agent_alive = first
-                    .and_then(|tab_index| snapshot.tabs.get(tab_index))
-                    .is_some_and(tab_has_agent);
-                let auto = first
+                let tabs = workspaces[index];
+                let target = space_target_tab(&tabs);
+                let tab = target.and_then(|tab_index| snapshot.tabs.get(tab_index));
+                let manual = if tabs.count < 2 {
+                    workspace.custom_label.then_some(workspace.label.as_str())
+                } else {
+                    tab.and_then(|tab| tab.custom_label.then_some(tab.label.as_str()))
+                };
+                let auto = target
                     .and_then(|tab_index| tab_auto_labels.get(tab_index))
                     .and_then(|label| label.as_deref());
-                let handle = workspace_handles
-                    .get(index)
-                    .and_then(|handle| handle.as_deref());
+                let agent_alive = tab.is_some_and(tab_has_agent);
                 target_label(
                     manual,
                     agent_alive,
                     auto,
                     workspace_symbol(workspace),
-                    handle,
+                    workspace_row_ids.get(index).and_then(|id| id.as_deref()),
                 )
             })
             .collect::<Vec<_>>();
@@ -285,8 +361,8 @@ impl SnapshotLabels {
             tab_auto_labels,
             workspace_space_labels,
             workspace_space_auto_labels,
+            workspace_row_ids,
             workspace_handles,
-            tab_space_labels,
             tab_bar_labels,
         }
     }
@@ -296,9 +372,9 @@ impl SnapshotLabels {
             && self.workspaces.len() == snapshot.workspaces.len()
             && self.workspace_space_labels.len() == snapshot.workspaces.len()
             && self.workspace_space_auto_labels.len() == snapshot.workspaces.len()
+            && self.workspace_row_ids.len() == snapshot.workspaces.len()
             && self.workspace_handles.len() == snapshot.workspaces.len()
             && self.tab_auto_labels.len() == snapshot.tabs.len()
-            && self.tab_space_labels.len() == snapshot.tabs.len()
             && self.tab_bar_labels.len() == snapshot.tabs.len()
             && self.boot_id == snapshot.boot_id
     }
@@ -358,9 +434,10 @@ impl<'a> LabeledSnapshot<'a> {
         self.workspace_tabs(workspace_index).count
     }
 
-    /// The active tab of the workspace when it is not the first one.
-    pub(crate) fn active_later_tab(self, workspace_index: usize) -> Option<usize> {
-        self.workspace_tabs(workspace_index).active_later
+    /// Index in `ClientShellSnapshot::tabs` of the tab shown in the Spaces row.
+    fn space_target_tab_index(self, workspace_index: usize) -> Option<usize> {
+        let tabs = self.workspace_tabs(workspace_index);
+        space_target_tab(&tabs)
     }
 
     fn tab_auto_label(self, tab_index: usize) -> Option<Cow<'a, str>> {
@@ -415,13 +492,6 @@ impl<'a> LabeledSnapshot<'a> {
         }
     }
 
-    /// Automatic label of the workspace: the one of its first tab.
-    pub(crate) fn workspace_auto_label(self, workspace_index: usize) -> Option<Cow<'a, str>> {
-        self.workspace_tabs(workspace_index)
-            .first
-            .and_then(|index| self.tab_auto_label(index))
-    }
-
     /// The `workspace` token: the manual label while an agent is alive in the
     /// first tab, otherwise the automatic label of the first tab, otherwise
     /// `fallback`.
@@ -440,23 +510,6 @@ impl<'a> LabeledSnapshot<'a> {
         )
     }
 
-    /// Canonical public handle of the workspace, without the `w` prefix.
-    pub(crate) fn workspace_handle(self, workspace_index: usize) -> Option<&'a str> {
-        match self.labels {
-            Some(labels) => labels
-                .workspace_handles
-                .get(workspace_index)
-                .and_then(|handle| handle.as_deref()),
-            None => self
-                .snapshot
-                .workspaces
-                .get(workspace_index)
-                .and_then(|workspace| {
-                    crate::workspace::public_workspace_handle(&workspace.workspace_id)
-                }),
-        }
-    }
-
     fn scan_tab_pair(self, tab: &ClientShellTab) -> Option<String> {
         let workspace = self
             .snapshot
@@ -467,41 +520,36 @@ impl<'a> LabeledSnapshot<'a> {
         tab_pair_id(handle, tab)
     }
 
-    fn scan_space_workspace_label(self, workspace_index: usize) -> Option<String> {
+    fn scan_space_row_id(self, workspace_index: usize) -> Option<String> {
         let workspace = self.snapshot.workspaces.get(workspace_index)?;
-        let first = self.workspace_tabs(workspace_index).first;
-        let manual = workspace.custom_label.then_some(workspace.label.as_str());
-        let agent_alive = first
-            .and_then(|index| self.snapshot.tabs.get(index))
-            .is_some_and(tab_has_agent);
-        let auto = first.and_then(|index| self.tab_auto_label(index));
-        let handle = crate::workspace::public_workspace_handle(&workspace.workspace_id);
-        target_label(
-            manual,
-            agent_alive,
-            auto.as_deref(),
-            workspace_symbol(workspace),
-            handle,
-        )
+        let tabs = self.workspace_tabs(workspace_index);
+        let target = space_target_tab(&tabs);
+        let tab = target.and_then(|index| self.snapshot.tabs.get(index));
+        let ws_handle = crate::workspace::public_workspace_handle(&workspace.workspace_id);
+        let tab_handle =
+            tab.and_then(|tab| crate::workspace::public_tab_handle(&tab.workspace_id, &tab.tab_id));
+        let pane_handle = tab.and_then(|tab| scan_focused_pane_handle(self.snapshot, tab));
+        space_row_id(ws_handle, tab_handle, pane_handle, tabs.count)
     }
 
-    fn scan_space_tab_label(self, tab_index: usize) -> Option<String> {
-        let tab = self.snapshot.tabs.get(tab_index)?;
-        let workspace = self
-            .snapshot
-            .workspaces
-            .iter()
-            .find(|workspace| workspace.workspace_id == tab.workspace_id)?;
-        let symbol = workspace_symbol(workspace);
-        let auto = self.tab_auto_label(tab_index);
-        let pair = self.scan_tab_pair(tab);
-        let manual = tab.custom_label.then_some(tab.label.as_str());
+    fn scan_space_workspace_label(self, workspace_index: usize) -> Option<String> {
+        let workspace = self.snapshot.workspaces.get(workspace_index)?;
+        let tabs = self.workspace_tabs(workspace_index);
+        let target = space_target_tab(&tabs);
+        let tab = target.and_then(|index| self.snapshot.tabs.get(index));
+        let row_id = self.scan_space_row_id(workspace_index);
+        let manual = if tabs.count < 2 {
+            workspace.custom_label.then_some(workspace.label.as_str())
+        } else {
+            tab.and_then(|tab| tab.custom_label.then_some(tab.label.as_str()))
+        };
+        let auto = target.and_then(|index| self.tab_auto_label(index));
         target_label(
             manual,
-            tab_has_agent(tab),
+            tab.is_some_and(tab_has_agent),
             auto.as_deref(),
-            symbol,
-            pair.as_deref(),
+            workspace_symbol(workspace),
+            row_id.as_deref(),
         )
     }
 
@@ -547,8 +595,53 @@ impl<'a> LabeledSnapshot<'a> {
         )
     }
 
-    /// Ready label of the workspace row in Spaces with the workspace
-    /// identifier; the flag tells whether the identifier was applied.
+    /// Facts of the tab described by the Spaces row: first tab for a
+    /// single-tab workspace, active tab for a multi-tab workspace; symbol is
+    /// the workspace's symbol.
+    pub(crate) fn space_row_facts(self, workspace_index: usize) -> LabelFacts<'a> {
+        let Some(workspace) = self.snapshot.workspaces.get(workspace_index) else {
+            return LabelFacts::default();
+        };
+        if self.tab_count(workspace_index) < 2 {
+            return self.workspace_facts(workspace_index);
+        }
+        let symbol = workspace_symbol(workspace);
+        match self
+            .space_target_tab_index(workspace_index)
+            .and_then(|index| self.snapshot.tabs.get(index))
+        {
+            Some(tab) => tab_facts(symbol, tab),
+            None => LabelFacts {
+                symbol,
+                ..LabelFacts::default()
+            },
+        }
+    }
+
+    /// Identifier shown in the Spaces row (`7M`, `7M:2`, `7M:2:3`).
+    pub(crate) fn space_row_identifier(self, workspace_index: usize) -> Option<Cow<'a, str>> {
+        if let Some(labels) = self.labels {
+            return labels
+                .workspace_row_ids
+                .get(workspace_index)
+                .and_then(|id| id.as_deref())
+                .map(Cow::Borrowed);
+        }
+        self.scan_space_row_id(workspace_index).map(Cow::Owned)
+    }
+
+    fn space_row_base_label(self, workspace_index: usize, fallback: &'a str) -> Cow<'a, str> {
+        if self.tab_count(workspace_index) < 2 {
+            return self.workspace_label(workspace_index, fallback);
+        }
+        match self.space_target_tab_index(workspace_index) {
+            Some(index) => self.tab_label(index),
+            None => self.workspace_label(workspace_index, fallback),
+        }
+    }
+
+    /// Ready label of the workspace row in Spaces with its identifier; the
+    /// flag tells whether the identifier was applied.
     pub(crate) fn space_workspace_label(
         self,
         workspace_index: usize,
@@ -562,59 +655,37 @@ impl<'a> LabeledSnapshot<'a> {
             {
                 return (Cow::Borrowed(label), true);
             }
-            return (self.workspace_label(workspace_index, fallback), false);
+            return (self.space_row_base_label(workspace_index, fallback), false);
         }
         if let Some(label) = self.scan_space_workspace_label(workspace_index) {
             return (Cow::Owned(label), true);
         }
-        (self.workspace_label(workspace_index, fallback), false)
+        (self.space_row_base_label(workspace_index, fallback), false)
     }
 
-    /// Automatic label of the workspace with its identifier for the
-    /// `auto_label` token of Spaces.
+    /// Automatic label of the tab shown in the Spaces row with the row
+    /// identifier for the `auto_label` token of Spaces.
     pub(crate) fn space_auto_label(self, workspace_index: usize) -> Option<Cow<'a, str>> {
         if let Some(labels) = self.labels {
-            if let Some(label) = labels
+            return labels
                 .workspace_space_auto_labels
                 .get(workspace_index)
                 .and_then(|label| label.as_deref())
-            {
-                return Some(Cow::Borrowed(label));
-            }
-            return self.workspace_auto_label(workspace_index);
+                .map(Cow::Borrowed);
         }
-        let auto = self.workspace_auto_label(workspace_index)?;
-        let Some(workspace) = self.snapshot.workspaces.get(workspace_index) else {
-            return Some(auto);
-        };
-        let Some(handle) = crate::workspace::public_workspace_handle(&workspace.workspace_id)
-        else {
-            return Some(auto);
-        };
-        Some(Cow::Owned(compose_label_with_id(
-            &auto,
-            workspace_symbol(workspace),
-            handle,
-        )))
-    }
-
-    /// Ready label of a tab row in Spaces: the workspace/tab pair without a
-    /// pane.
-    pub(crate) fn space_tab_label(self, tab_index: usize) -> Cow<'a, str> {
-        if let Some(labels) = self.labels {
-            if let Some(label) = labels
-                .tab_space_labels
-                .get(tab_index)
-                .and_then(|label| label.as_deref())
-            {
-                return Cow::Borrowed(label);
-            }
-            return self.tab_label(tab_index);
-        }
-        if let Some(label) = self.scan_space_tab_label(tab_index) {
-            return Cow::Owned(label);
-        }
-        self.tab_label(tab_index)
+        let workspace = self.snapshot.workspaces.get(workspace_index)?;
+        let auto = self
+            .space_target_tab_index(workspace_index)
+            .and_then(|index| self.tab_auto_label(index))?;
+        let row_id = self.scan_space_row_id(workspace_index);
+        Some(match row_id {
+            Some(id) => Cow::Owned(compose_label_with_id(
+                &auto,
+                workspace_symbol(workspace),
+                &id,
+            )),
+            None => auto,
+        })
     }
 
     /// Ready label of a tab in the tab bar: the workspace/tab pair and, for a

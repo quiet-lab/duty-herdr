@@ -186,40 +186,182 @@ fn collapsed_focused_descendant_keeps_visible_ancestor_trunk() {
 }
 
 #[test]
-fn active_later_tab_keeps_ancestor_trunks() {
+fn tabs_are_not_tree_nodes_and_keep_ancestor_trunks_and_block_height() {
+    // A -> B (2 tabs, active second), E; B -> C; every workspace has branch for 2 rows.
     let mut projected = tree(
         vec![
-            ws("a", None, AgentStatus::Idle, false, None, None),
-            ws("b", Some("a"), AgentStatus::Idle, false, None, None),
-            ws("e", Some("a"), AgentStatus::Idle, false, None, None),
+            ws("a", None, AgentStatus::Idle, true, Some("main"), None),
+            ws("b", Some("a"), AgentStatus::Idle, false, Some("main"), None),
+            ws("e", Some("a"), AgentStatus::Idle, false, Some("main"), None),
+            ws("c", Some("b"), AgentStatus::Idle, false, Some("main"), None),
         ],
-        None,
+        Some("a"),
     );
-    let mut first = projected.tabs[0].clone();
-    first.tab_id = "b:tab_1".into();
-    first.workspace_id = "b".into();
-    let mut second = first.clone();
-    second.tab_id = "b:tab_2".into();
-    second.number = 2;
-    second.place = Some("notes".into());
-    second.foreground_process = Some("htop".into());
-    projected.tabs = vec![first, second];
-    projected.workspaces[0].active_tab_id = "a:tab_1".into();
-    projected.workspaces[1].active_tab_id = "b:tab_2".into();
-    let (state, rows) = composed(projected);
-    let hit = state
+    let mut tabs = Vec::new();
+    for (ws_id, t_id, place, app, focused) in [
+        ("a", "a:t1", "root", "pi", true),
+        ("a", "a:t2", "notes", "htop", false),
+        ("b", "b:t1", "b-one", "vim", true),
+        ("b", "b:t2", "b-two", "top", false),
+        ("c", "c:t1", "c-one", "sh", false),
+        ("e", "e:t1", "e-one", "sh", false),
+    ] {
+        let mut tab = projected.tabs[0].clone();
+        tab.tab_id = t_id.into();
+        tab.workspace_id = ws_id.into();
+        tab.label = t_id.into();
+        tab.custom_label = false;
+        tab.focused = focused;
+        tab.place = Some(place.into());
+        tab.foreground_process = Some(app.into());
+        tab.agent_label = None;
+        tabs.push(tab);
+    }
+    projected.tabs = tabs;
+    projected.workspaces[0].active_tab_id = "a:t2".into(); // not focused_tab, background multi-pane-free workspace
+    projected.workspaces[1].active_tab_id = "b:t2".into();
+
+    let config: Config = toml::from_str(
+        "[ui.sidebar.spaces]\nrows = [[\"state_icon\", \"workspace\"], [\"auto_label\"]]",
+    )
+    .expect("config");
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    let frame = state.compose(106, 24).expect("composed frame");
+    let rows = frame_rows(&frame);
+    // Depth-first workspace order without tab rows between blocks.
+    let hits: Vec<_> = state
         .hits
         .workspaces
         .iter()
-        .find(|hit| hit.workspace_id == "b")
-        .expect("b hit");
-    let tab_row = rows[usize::from(hit.rect.y + 1)]
+        .map(|h| (h.workspace_id.as_str(), h.rect))
+        .collect();
+    let pos = |id: &str| hits.iter().position(|(h, _)| *h == id).unwrap();
+    assert!(pos("a") < pos("b") && pos("b") < pos("c") && pos("c") < pos("e"));
+    let b_rect = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|h| h.workspace_id == "b")
+        .unwrap()
+        .rect;
+    let e_rect = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|h| h.workspace_id == "e")
+        .unwrap()
+        .rect;
+    let c_rect = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|h| h.workspace_id == "c")
+        .unwrap()
+        .rect;
+    assert_eq!(b_rect.height, 2);
+    assert_eq!(c_rect.y, b_rect.y + 2);
+    assert_eq!(e_rect.y, c_rect.y + 2);
+    assert_eq!(b_rect.y, state.hits.workspaces[0].rect.y + 2);
+
+    assert!(
+        row_prefix(&state, &rows, "b").starts_with("├ "),
+        "{:?}",
+        row_prefix(&state, &rows, "b")
+    );
+    assert!(
+        row_prefix(&state, &rows, "c").starts_with("│ └ "),
+        "{:?}",
+        row_prefix(&state, &rows, "c")
+    );
+    assert!(
+        row_prefix(&state, &rows, "e").starts_with("└ "),
+        "{:?}",
+        row_prefix(&state, &rows, "e")
+    );
+
+    // Continuation row of root a has two leading spaces and no branch connector.
+    let a_rect = state.hits.workspaces[0].rect;
+    let cont = rows[usize::from(a_rect.y + 1)]
         .chars()
-        .skip(usize::from(hit.rect.x))
+        .skip(usize::from(a_rect.x))
+        .take(usize::from(a_rect.width))
         .collect::<String>();
-    assert!(tab_row.starts_with("│ └ "), "{tab_row:?}");
+    assert!(
+        cont.starts_with("  ") && !cont.contains('├') && !cont.contains('└'),
+        "{cont:?}"
+    );
+
+    // Active second tab label is shown in b's own row, with no child row for b's tab.
+    let b_first = &rows[usize::from(b_rect.y)];
+    assert!(
+        b_first.contains("b-two") || b_first.contains("b-one"),
+        "{b_first}"
+    );
+    assert!(b_first.contains("b-two"), "{b_first}");
+    assert!(!rows
+        .iter()
+        .any(|r| r.contains("└ b-two") || r.contains("│ └ b-two")));
 }
 
+#[test]
+fn multi_tab_workspace_hit_and_collapse_ignore_tab_rows() {
+    let mut projected = tree(
+        vec![
+            ws("a", None, AgentStatus::Idle, true, Some("main"), None),
+            ws("b", Some("a"), AgentStatus::Idle, false, Some("main"), None),
+            ws("x", None, AgentStatus::Idle, false, None, None),
+        ],
+        Some("x"),
+    );
+    let mut tabs = Vec::new();
+    for (ws_id, t_id, place, app, focused) in [
+        ("a", "a:t1", "herdr", "pi", false),
+        ("a", "a:t2", "notes", "htop", true),
+        ("b", "b:t1", "child", "vim", false),
+        ("x", "x:t1", "out", "sh", true),
+    ] {
+        let mut tab = snapshot().tabs[0].clone();
+        tab.tab_id = t_id.into();
+        tab.workspace_id = ws_id.into();
+        tab.place = Some(place.into());
+        tab.foreground_process = Some(app.into());
+        tab.focused = focused;
+        tabs.push(tab);
+    }
+    projected.tabs = tabs;
+    projected.workspaces[0].active_tab_id = "a:t2".into();
+    projected.focused_tab_id = Some("x:t1".into());
+
+    let (mut state, _) = composed(projected.clone());
+    let a_rect = state.hits.workspaces[0].rect;
+    assert_eq!(a_rect.height, 2, "{a_rect:?}");
+    let b_y = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|h| h.workspace_id == "b")
+        .unwrap()
+        .rect
+        .y;
+    assert_eq!(b_y, a_rect.y + 2);
+
+    let key = super::super::sidebar::parent_group_key(&projected, 0).expect("group key");
+    state.collapsed_groups.insert(key);
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    let frame = state.compose(106, 24).expect("collapsed frame");
+    let rows = frame_rows(&frame);
+    let visible: Vec<_> = state
+        .hits
+        .workspaces
+        .iter()
+        .map(|h| h.workspace_id.as_str())
+        .collect();
+    assert_eq!(visible, vec!["a", "x"], "{rows:#?}");
+    assert_eq!(state.hits.workspaces[0].rect.height, 2);
+}
 #[test]
 fn last_visible_sibling_uses_corner_after_collapse_hides_the_next_sibling() {
     // Parent a has children b and c in that order. Collapsing b's subtree does
