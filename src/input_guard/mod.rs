@@ -201,6 +201,11 @@ impl InputGuardHub {
             *store = candidate;
         }
         let record = store.panes.get(&pane_id).cloned();
+        let empty = GuardRecord {
+            pane_id: pane_id.clone(),
+            ..GuardRecord::default()
+        };
+        let outbox = self.outbox_state_at_registration(&pane_id, record.as_ref().unwrap_or(&empty));
         if let Some(record) = record {
             let recovery_blocked = active
                 && record.state == InputGuardState::Active
@@ -212,12 +217,10 @@ impl InputGuardHub {
             } else {
                 entry.barriers.deactivate(&record.guard_id, record.epoch);
             }
-            let outbox = self.outbox_state(&pane_id, &record);
             outbox.set_orphaned(false);
             outbox.set_guard_active(active);
         } else {
-            self.outbox_state_optional(&pane_id, None)
-                .set_orphaned(false);
+            outbox.set_orphaned(false);
         }
     }
 
@@ -956,6 +959,33 @@ impl InputGuardHub {
         self.outbox_state_optional(pane_id, Some(record))
     }
 
+    fn outbox_state_at_registration(
+        &self,
+        pane_id: &str,
+        record: &GuardRecord,
+    ) -> Arc<OutboxState> {
+        let root = self
+            .store
+            .path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""))
+            .join("outbox");
+        self.lock_outbox()
+            .entry(pane_id.to_owned())
+            .or_insert_with(|| {
+                Arc::new(OutboxState::load(
+                    pane_id,
+                    record.saved_state_version,
+                    record.state != InputGuardState::Released,
+                    record.next_queue_seq,
+                    &record.persisted,
+                    &root,
+                    false,
+                ))
+            })
+            .clone()
+    }
+
     fn outbox_state_optional(
         &self,
         pane_id: &str,
@@ -976,15 +1006,15 @@ impl InputGuardHub {
         self.lock_outbox()
             .entry(pane_id.to_owned())
             .or_insert_with(|| {
-                Arc::new(OutboxState::load(
-                    pane_id,
+                // RPC access must never rehydrate leases or scan item files outside startup/registration.
+                let state = Arc::new(OutboxState::empty(
                     record.saved_state_version,
                     record.state != InputGuardState::Released,
                     record.next_queue_seq,
-                    &record.persisted,
-                    &root,
-                    orphaned,
-                ))
+                    root.join(pane_id),
+                ));
+                state.set_orphaned(orphaned);
+                state
             })
             .clone()
     }

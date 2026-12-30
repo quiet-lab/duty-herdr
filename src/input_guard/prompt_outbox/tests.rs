@@ -146,6 +146,27 @@ fn enqueue_is_durable_idempotent_and_precedes_guard() {
 }
 
 #[test]
+fn lazy_outbox_access_preserves_live_inflight_state() {
+    let fixture = Fixture::new();
+    fixture.enqueue("delivery", "hello");
+    fixture.register("consumer", "session");
+    let delivered = fixture.next("consumer", "session");
+    assert!(delivered.item.is_some());
+
+    let record = fixture.hub.lock_store().panes.get("p_1").cloned();
+    let first = fixture.hub.outbox_state_optional("p_1", record.as_ref());
+    let second = fixture.hub.outbox_state_optional("p_1", record.as_ref());
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    let inner = second.lock();
+    assert_eq!(inner.state_version, delivered.state_version);
+    assert_eq!(inner.items.len(), 1);
+    assert!(inner
+        .items
+        .values()
+        .all(|item| item.status == PromptDeliveryStatus::Inflight));
+}
+
+#[test]
 fn enqueue_validates_delivery_id_and_text_before_writing() {
     let fixture = Fixture::new();
     for delivery_id in [String::new(), "x".repeat(257)] {
