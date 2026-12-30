@@ -5,7 +5,6 @@ pub(crate) mod store;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
 };
 
 use crate::{
@@ -21,9 +20,11 @@ use crate::{
 use crate::outbox::{unix_now_ms, OutboxState};
 use store::{GuardRecord, GuardStore, GuardStoreInner, ReleasedTombstone};
 
-pub(crate) const GUARD_LIVENESS_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+pub(crate) const GUARD_LIVENESS_SWEEP_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(2);
 #[cfg(not(unix))]
-const WRITER_BARRIER_TIMEOUT: Duration = Duration::from_millis(150);
+const WRITER_BARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GuardError {
@@ -129,6 +130,7 @@ impl InputGuardHub {
         }
     }
 
+    #[cfg(not(test))]
     pub(crate) fn spawn_sweep(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         if let Err(error) =

@@ -108,11 +108,23 @@ fn cli_queue_delivery_id_and_force_bypass_raw_guard() {
     )
     .status
     .success());
+    assert!(run_cli(
+        &socket_path,
+        &["pane", "send-keys", "--force", &pane_id, "enter"],
+    )
+    .status
+    .success());
+    assert!(run_cli(
+        &socket_path,
+        &["pane", "run", "--force", &pane_id, "forced run"],
+    )
+    .status
+    .success());
     cleanup_spawned_herdr(herdr, base);
 }
 
 const OUTBOX_SCRIPT: &str = r#"
-import json, os, socket, sys, time, threading
+import hashlib, json, os, socket, sys, time, threading
 socket_path, pane_id, output_path = sys.argv[1:]
 next_id = 0
 id_lock = threading.Lock()
@@ -156,6 +168,11 @@ repeat = call("agent.prompt", {
     "target": pane_id, "text": "first", "queue": True, "delivery_id": "one"
 })
 assert repeat["result"]["queue_seq"] == queued["result"]["queue_seq"]
+valid_hash = call("agent.prompt", {
+    "target": pane_id, "text": "first", "queue": True, "delivery_id": "one",
+    "body_hash": hashlib.sha256(b"first").hexdigest()
+})
+assert valid_hash["result"]["queue_seq"] == queued["result"]["queue_seq"]
 wrong_hash = call("agent.prompt", {
     "target": pane_id, "text": "first", "queue": True, "delivery_id": "one",
     "body_hash": "00"
@@ -252,7 +269,7 @@ waiter = threading.Thread(target=wait_in_background)
 waiter.start()
 time.sleep(0.02)
 status_started = time.monotonic()
-concurrent_status = call("agent.prompt_status", {"pane_id": pane_id})
+concurrent_status = call("pane.input_guard.status", {"pane_id": pane_id})
 status_elapsed = time.monotonic() - status_started
 assert status_elapsed < 0.2, status_elapsed
 waiter.join(2)

@@ -196,21 +196,11 @@ impl OutboxState {
             })
             .map(|item| item.queue_seq)
             .collect();
-        let mut changed = false;
-        for queue_seq in expired {
-            let Some(original) = inner.items.get(&queue_seq).cloned() else {
-                continue;
-            };
-            let mut item = original.clone();
-            item.reset_for_redelivery();
-            write_item(&inner.directory, &item)?;
-            inner.items.insert(queue_seq, item);
-            changed = true;
-        }
-        if changed {
+        let changed = reset_items_locked(inner, expired)?;
+        if changed > 0 {
             self.bump_locked(inner);
         }
-        Ok(changed)
+        Ok(changed > 0)
     }
 
     pub(crate) fn reset_in_memory_locked(&self, inner: &mut OutboxStateInner) -> io::Result<usize> {
@@ -220,17 +210,7 @@ impl OutboxState {
             .filter(|item| item.status == PromptDeliveryStatus::InMemory)
             .map(|item| item.queue_seq)
             .collect();
-        let mut reset = 0;
-        for queue_seq in queue_seqs {
-            let Some(mut item) = inner.items.get(&queue_seq).cloned() else {
-                continue;
-            };
-            item.reset_for_redelivery();
-            write_item(&inner.directory, &item)?;
-            inner.items.insert(queue_seq, item);
-            reset += 1;
-        }
-        Ok(reset)
+        reset_items_locked(inner, queue_seqs)
     }
 
     /// Edge-triggered wait: queued availability and elapsed backoff never wake
@@ -277,6 +257,38 @@ impl OutboxState {
             inner.state_version,
         ))
     }
+}
+
+/// Writes a batch of redelivery transitions before publishing any of them in
+/// memory. A failed batch restores the files already replaced in this pass.
+fn reset_items_locked(inner: &mut OutboxStateInner, queue_seqs: Vec<u64>) -> io::Result<usize> {
+    let mut transitions = Vec::new();
+    for queue_seq in queue_seqs {
+        let Some(original) = inner.items.get(&queue_seq).cloned() else {
+            continue;
+        };
+        let mut replacement = original.clone();
+        replacement.reset_for_redelivery();
+        transitions.push((queue_seq, original, replacement));
+    }
+
+    let mut written = 0;
+    for (_, _, replacement) in &transitions {
+        if let Err(error) = write_item(&inner.directory, replacement) {
+            for (_, original, _) in transitions.iter().take(written) {
+                if let Err(rollback_error) = write_item(&inner.directory, original) {
+                    tracing::warn!(delivery_id = original.delivery_id, %rollback_error, "failed to roll back prompt outbox redelivery file");
+                }
+            }
+            return Err(error);
+        }
+        written += 1;
+    }
+    let changed = transitions.len();
+    for (queue_seq, _, replacement) in transitions {
+        inner.items.insert(queue_seq, replacement);
+    }
+    Ok(changed)
 }
 
 pub(crate) fn unix_now_ms() -> u64 {
@@ -345,7 +357,9 @@ mod tests {
         let pane_directory = root.join("p_1");
         let mut first = item(1, PromptDeliveryStatus::Inflight);
         first.session_file = Some("old.jsonl".into());
-        let second = item(2, PromptDeliveryStatus::InMemory);
+        let mut second = item(2, PromptDeliveryStatus::InMemory);
+        second.consecutive_unobserved = 3;
+        second.eligible_after_ms = 123_456;
         let third = item(3, PromptDeliveryStatus::Queued);
         write_item(&pane_directory, &first).unwrap();
         write_item(&pane_directory, &second).unwrap();
@@ -371,6 +385,8 @@ mod tests {
         assert_eq!(inner.items.len(), 2);
         assert_eq!(inner.items[&1].status, PromptDeliveryStatus::Queued);
         assert_eq!(inner.items[&2].status, PromptDeliveryStatus::Queued);
+        assert_eq!(inner.items[&2].consecutive_unobserved, 3);
+        assert_eq!(inner.items[&2].eligible_after_ms, 123_456);
         assert_eq!(inner.items[&1].previous_session_files, ["old.jsonl"]);
         assert_eq!(inner.next_queue_seq, 4);
         assert!(!item_path(&pane_directory, &third).exists());
