@@ -103,7 +103,52 @@ pub enum ResponseResult {
         argv: Vec<String>,
     },
     AgentPrompted {
-        agent: AgentInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_status: Option<super::prompt_outbox::PromptDeliveryStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_version: Option<u64>,
+    },
+    PromptStatus {
+        supported: bool,
+        state_version: u64,
+        structured_consumer: bool,
+        counts: super::prompt_outbox::PromptOutboxCounts,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<super::prompt_outbox::PromptStatusEntry>,
+    },
+    PromptConsumerRegistered {
+        ok: bool,
+        state_version: u64,
+    },
+    PromptNext {
+        state_version: u64,
+        item: Option<super::prompt_outbox::PromptOutboxDelivery>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    PromptAcked {
+        ok: bool,
+        status: super::prompt_outbox::PromptDeliveryStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        already_acknowledged: Option<bool>,
+        state_version: u64,
+    },
+    PromptNacked {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ignored: Option<bool>,
+        state_version: u64,
+    },
+    PromptWaitResult {
+        changed: bool,
+        guard_active: bool,
+        state_version: u64,
     },
     AgentList {
         agents: Vec<AgentInfo>,

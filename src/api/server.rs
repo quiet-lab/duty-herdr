@@ -24,6 +24,7 @@ use crate::ipc::{
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
 mod input_guard;
+mod prompt_outbox;
 #[cfg(test)]
 mod subscription_socket_tests;
 
@@ -426,6 +427,31 @@ fn handle_connection_with_stop(
             let response = input_guard::clear(input_guard_hub, request_id, params);
             write_text_line_allow_disconnect(&mut stream, &response)
         }
+        Method::AgentPromptStatus(params) => {
+            let response = prompt_outbox::status(input_guard_hub, request_id, params);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
+        Method::AgentPromptConsumerRegister(params) => {
+            let peer_pid = crate::platform::local_stream_peer_pid(&stream);
+            let response = prompt_outbox::register(input_guard_hub, request_id, params, peer_pid);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
+        Method::AgentPromptNext(params) => {
+            let response = prompt_outbox::next(input_guard_hub, request_id, params);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
+        Method::AgentPromptAck(params) => {
+            let response = prompt_outbox::ack(input_guard_hub, request_id, params);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
+        Method::AgentPromptNack(params) => {
+            let response = prompt_outbox::nack(input_guard_hub, request_id, params);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
+        Method::AgentPromptWait(params) => {
+            let response = prompt_outbox::wait(input_guard_hub, request_id, params);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
         #[cfg(unix)]
         Method::ServerSshAgentRegister(params) => {
             let lease = ssh_agents
@@ -503,6 +529,13 @@ fn handle_connection_with_stop(
             finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
         }
         Method::AgentPrompt(params) => {
+            if params.queue == Some(true) {
+                if let Some(response) = queued_prompt_body_hash_error(line, &request_id, &params) {
+                    return write_text_line_allow_disconnect(&mut stream, &response);
+                }
+                let response = prompt_outbox::enqueue(input_guard_hub, request_id, params);
+                return write_text_line_allow_disconnect(&mut stream, &response);
+            }
             let response = prompt_agent(
                 request_id.clone(),
                 params,
@@ -1066,6 +1099,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
                 target: "reviewer".into(),
                 text: "review this".into(),
                 wait: None,
+                ..Default::default()
             }),
         },
         &tx,
@@ -1073,6 +1107,36 @@ fn caller_timeout_dispatch_uses_timeout_error() {
     );
     let error: ErrorResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(error.error.code, "timeout");
+}
+
+fn queued_prompt_body_hash_error(
+    line: &str,
+    request_id: &str,
+    params: &crate::api::schema::AgentPromptParams,
+) -> Option<String> {
+    let supplied = serde_json::from_str::<serde_json::Value>(line)
+        .ok()?
+        .get("params")?
+        .get("body_hash")?
+        .as_str()
+        .map(str::to_owned);
+    let supplied = match supplied {
+        Some(supplied) => supplied,
+        None => {
+            return Some(error_response_json(
+                request_id.to_owned(),
+                "invalid_request",
+                "body_hash must be a SHA-256 hexadecimal string".into(),
+            ))
+        }
+    };
+    (supplied != crate::outbox::body_hash(&params.text)).then(|| {
+        error_response_json(
+            request_id.to_owned(),
+            "invalid_request",
+            "client body_hash does not match the prompt text".into(),
+        )
+    })
 }
 
 fn error_response_json(id: String, code: &str, message: String) -> String {

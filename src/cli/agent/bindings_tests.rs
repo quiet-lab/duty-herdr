@@ -120,6 +120,36 @@ fn agent_projection_nested_wait_omission_and_repeated_statuses() {
 }
 
 #[test]
+fn agent_projection_queue_delivery_metadata_and_force() {
+    assert_eq!(
+        params(&[
+            "prompt",
+            "w1:p1",
+            "queued text",
+            "--queue",
+            "--delivery-id",
+            "delivery-1",
+            "--metadata",
+            "source=duty",
+            "--metadata",
+            "task_id=b2",
+        ]),
+        serde_json::json!({
+            "target":"w1:p1", "text":"queued text", "queue":true,
+            "delivery_id":"delivery-1", "metadata":{"source":"duty", "task_id":"b2"}
+        })
+    );
+    assert_eq!(
+        params(&["prompt", "w1:p1", "forced", "--force"]),
+        serde_json::json!({"target":"w1:p1", "text":"forced", "force":true})
+    );
+    assert!(matches!(
+        parse(&["prompt", "w1:p1", "missing id", "--queue"]),
+        Err(ParseError::Clap(_))
+    ));
+}
+
+#[test]
 fn agent_projection_raw_vectors_and_start_defaults() {
     assert_eq!(
         params(&["send-keys", "opaque", "esc", "--literal", "two words", ""]),

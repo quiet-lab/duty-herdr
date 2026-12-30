@@ -1241,8 +1241,173 @@
     },
     "request": {
       "$defs": {
+        "AgentPromptAckParams": {
+          "additionalProperties": false,
+          "properties": {
+            "body_hash": {
+              "type": "string"
+            },
+            "consumer_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "delivery_id": {
+              "type": "string"
+            },
+            "entry_id": {
+              "type": "string"
+            },
+            "lease_generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "persisted": {
+              "default": true,
+              "type": "boolean"
+            },
+            "session_file": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "delivery_id",
+            "body_hash",
+            "session_id",
+            "entry_id"
+          ],
+          "type": "object"
+        },
+        "AgentPromptConsumerRegisterParams": {
+          "additionalProperties": false,
+          "properties": {
+            "consumer_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "previous_session_file": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session_file": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "consumer_id",
+            "pid",
+            "session_id"
+          ],
+          "type": "object"
+        },
+        "AgentPromptNackParams": {
+          "additionalProperties": false,
+          "properties": {
+            "consumer_id": {
+              "type": "string"
+            },
+            "delivery_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "release_reservation": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "pane_id",
+            "delivery_id",
+            "consumer_id",
+            "reason",
+            "release_reservation"
+          ],
+          "type": "object"
+        },
+        "AgentPromptNextParams": {
+          "additionalProperties": false,
+          "properties": {
+            "consumer_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "consumer_id",
+            "session_id"
+          ],
+          "type": "object"
+        },
         "AgentPromptParams": {
           "properties": {
+            "delivery_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "force": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "metadata": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "queue": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "target": {
               "type": "string"
             },
@@ -1266,6 +1431,24 @@
           ],
           "type": "object"
         },
+        "AgentPromptStatusParams": {
+          "additionalProperties": false,
+          "properties": {
+            "delivery_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pane_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "AgentPromptWaitOptions": {
           "properties": {
             "timeout_ms": {
@@ -1283,6 +1466,30 @@
               "type": "array"
             }
           },
+          "type": "object"
+        },
+        "AgentPromptWaitParams": {
+          "additionalProperties": false,
+          "properties": {
+            "after_version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "timeout_ms": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pane_id",
+            "after_version",
+            "timeout_ms"
+          ],
           "type": "object"
         },
         "AgentReadParams": {
@@ -3333,6 +3540,12 @@
         },
         "PaneSendInputParams": {
           "properties": {
+            "force": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "keys": {
               "items": {
                 "type": "string"
@@ -3353,6 +3566,12 @@
         },
         "PaneSendKeysParams": {
           "properties": {
+            "force": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "keys": {
               "items": {
                 "type": "string"
@@ -3371,6 +3590,12 @@
         },
         "PaneSendTextParams": {
           "properties": {
+            "force": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "pane_id": {
               "type": "string"
             },
@@ -5699,6 +5924,102 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentPromptParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.prompt_status",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptStatusParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.prompt_consumer_register",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptConsumerRegisterParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.prompt_next",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptNextParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.prompt_ack",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptAckParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.prompt_nack",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptNackParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.prompt_wait",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptWaitParams"
             }
           },
           "required": [
@@ -9720,6 +10041,134 @@
             }
           ]
         },
+        "PromptDeliveryStatus": {
+          "enum": [
+            "queued",
+            "inflight",
+            "in_memory",
+            "persisted"
+          ],
+          "type": "string"
+        },
+        "PromptOutboxCounts": {
+          "properties": {
+            "in_memory": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "inflight": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "queued": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "queued",
+            "inflight",
+            "in_memory"
+          ],
+          "type": "object"
+        },
+        "PromptOutboxDelivery": {
+          "properties": {
+            "body_hash": {
+              "type": "string"
+            },
+            "delivery_id": {
+              "type": "string"
+            },
+            "known_session_files": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "lease_generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "previous_session_files": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "queue_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "delivery_id",
+            "text",
+            "body_hash",
+            "queue_seq",
+            "lease_generation",
+            "previous_session_files",
+            "known_session_files"
+          ],
+          "type": "object"
+        },
+        "PromptStatusEntry": {
+          "properties": {
+            "attempts": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "body_hash": {
+              "type": "string"
+            },
+            "delivery_id": {
+              "type": "string"
+            },
+            "entry_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "queue_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "session_file": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/PromptDeliveryStatus"
+            }
+          },
+          "required": [
+            "delivery_id",
+            "status",
+            "queue_seq",
+            "attempts",
+            "body_hash"
+          ],
+          "type": "object"
+        },
         "ReadFormat": {
           "enum": [
             "text",
@@ -10050,7 +10499,46 @@
             {
               "properties": {
                 "agent": {
-                  "$ref": "#/schemas/success_response/$defs/AgentInfo"
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AgentInfo"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "delivery_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "queue_seq": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "queue_status": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/PromptDeliveryStatus"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "state_version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
                 },
                 "type": {
                   "const": "agent_prompted",
@@ -10058,8 +10546,189 @@
                 }
               },
               "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "counts": {
+                  "$ref": "#/schemas/success_response/$defs/PromptOutboxCounts"
+                },
+                "entry": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/PromptStatusEntry"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "state_version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "structured_consumer": {
+                  "type": "boolean"
+                },
+                "supported": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "prompt_status",
+                  "type": "string"
+                }
+              },
+              "required": [
                 "type",
-                "agent"
+                "supported",
+                "state_version",
+                "structured_consumer",
+                "counts"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "ok": {
+                  "type": "boolean"
+                },
+                "state_version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_consumer_registered",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "ok",
+                "state_version"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "item": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/PromptOutboxDelivery"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state_version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_next",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "state_version"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "already_acknowledged": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "state_version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "status": {
+                  "$ref": "#/schemas/success_response/$defs/PromptDeliveryStatus"
+                },
+                "type": {
+                  "const": "prompt_acked",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "ok",
+                "status",
+                "state_version"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "ignored": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "state_version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_nacked",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "ok",
+                "state_version"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "changed": {
+                  "type": "boolean"
+                },
+                "guard_active": {
+                  "type": "boolean"
+                },
+                "state_version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_wait_result",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "changed",
+                "guard_active",
+                "state_version"
               ],
               "type": "object"
             },

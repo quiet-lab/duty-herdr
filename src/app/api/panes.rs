@@ -2002,6 +2002,7 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        audit_pane_force(&id, params.force == Some(true));
         if params.submit {
             let (text, enter) =
                 super::super::api_helpers::encode_api_submission_parts(runtime, &params.text);
@@ -2016,7 +2017,13 @@ impl App {
                     std::time::Duration::from_secs(5)
                 },
                 1,
-                crate::pty::input_guard::InputOrigin::Synthetic,
+                if params.force == Some(true) {
+                    crate::pty::input_guard::InputOrigin::SyntheticForce {
+                        audit_id: id.clone(),
+                    }
+                } else {
+                    crate::pty::input_guard::InputOrigin::Synthetic
+                },
             );
             #[cfg(windows)]
             let queued = runtime.queue_user_input_submission(
@@ -2024,14 +2031,26 @@ impl App {
                 Bytes::from(enter),
                 std::time::Duration::from_millis(300),
                 None,
-                crate::pty::input_guard::InputOrigin::Synthetic,
+                if params.force == Some(true) {
+                    crate::pty::input_guard::InputOrigin::SyntheticForce {
+                        audit_id: id.clone(),
+                    }
+                } else {
+                    crate::pty::input_guard::InputOrigin::Synthetic
+                },
             );
             if let Err(err) = queued {
                 return encode_pane_submission_error(id, err);
             }
         } else if let Err(err) = runtime.try_send_bytes(
             Bytes::from(params.text),
-            crate::pty::input_guard::InputOrigin::Synthetic,
+            if params.force == Some(true) {
+                crate::pty::input_guard::InputOrigin::SyntheticForce {
+                    audit_id: id.clone(),
+                }
+            } else {
+                crate::pty::input_guard::InputOrigin::Synthetic
+            },
         ) {
             return encode_pane_enqueue_error(id, err);
         }
@@ -2061,9 +2080,16 @@ impl App {
         if let Err(err) = runtime.validate_input_submission(&bytes) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
+        audit_pane_force(&id, params.force == Some(true));
         if let Err(err) = runtime.try_send_bytes(
             Bytes::from(bytes),
-            crate::pty::input_guard::InputOrigin::Synthetic,
+            if params.force == Some(true) {
+                crate::pty::input_guard::InputOrigin::SyntheticForce {
+                    audit_id: id.clone(),
+                }
+            } else {
+                crate::pty::input_guard::InputOrigin::Synthetic
+            },
         ) {
             return encode_pane_enqueue_error(id, err);
         }
@@ -2166,14 +2192,27 @@ impl App {
         if bytes.is_empty() {
             return encode_success(id, ResponseResult::Ok {});
         }
+        audit_pane_force(&id, params.force == Some(true));
         if let Err(err) = runtime.try_send_bytes(
             Bytes::from(bytes),
-            crate::pty::input_guard::InputOrigin::Synthetic,
+            if params.force == Some(true) {
+                crate::pty::input_guard::InputOrigin::SyntheticForce {
+                    audit_id: id.clone(),
+                }
+            } else {
+                crate::pty::input_guard::InputOrigin::Synthetic
+            },
         ) {
             return encode_pane_enqueue_error(id, err);
         }
 
         encode_success(id, ResponseResult::Ok {})
+    }
+}
+
+fn audit_pane_force(id: &str, force: bool) {
+    if force {
+        tracing::warn!(audit_id = id, "forcing pane input past the input guard");
     }
 }
 
@@ -2630,6 +2669,17 @@ mod tests {
             assert_eq!(value.as_object().unwrap().len(), 2);
         }
         assert!(rx.try_recv().is_err());
+        let forced = app.handle_api_request(
+            serde_json::from_value(serde_json::json!({
+                "id": "force",
+                "method": "pane.send_text",
+                "params": {"pane_id": pane_id, "text": "forced", "force": true}
+            }))
+            .unwrap(),
+        );
+        let success: SuccessResponse = serde_json::from_str(&forced).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"forced"));
     }
 
     #[tokio::test]
@@ -2659,6 +2709,7 @@ mod tests {
                     "ctrl+k".into(),
                     "ctrl+l".into(),
                 ],
+                force: None,
             }),
         });
 
@@ -2681,6 +2732,7 @@ mod tests {
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
                 pane_id,
                 keys: vec!["shift+tab".into()],
+                force: None,
             }),
         });
 
@@ -3044,6 +3096,7 @@ mod tests {
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
                 pane_id,
                 keys: vec!["C-c".into(), "c-c".into(), "ctrl+c".into()],
+                force: None,
             }),
         });
 
@@ -3073,6 +3126,7 @@ mod tests {
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
                 pane_id,
                 keys: vec!["cmd+c".into()],
+                force: None,
             }),
         });
 
@@ -3102,6 +3156,7 @@ mod tests {
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
                 pane_id,
                 keys: vec!["cmd+c".into()],
+                force: None,
             }),
         });
 
@@ -3122,6 +3177,7 @@ mod tests {
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
                 pane_id,
                 keys: vec!["+".into()],
+                force: None,
             }),
         });
 
@@ -3151,6 +3207,7 @@ mod tests {
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
                 pane_id,
                 keys: vec!["shift+?".into()],
+                force: None,
             }),
         });
 
@@ -3175,6 +3232,7 @@ mod tests {
                 pane_id,
                 text: "A != B".into(),
                 keys: vec!["Enter".into()],
+                force: None,
             }),
         });
 
@@ -3197,6 +3255,7 @@ mod tests {
                 pane_id,
                 text: String::new(),
                 keys: vec!["ctrl+j".into()],
+                force: None,
             }),
         });
 
@@ -3216,6 +3275,7 @@ mod tests {
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
                 pane_id,
                 keys: vec!["ctrl+h".into(), "not-a-key".into()],
+                force: None,
             }),
         });
 
@@ -3236,6 +3296,7 @@ mod tests {
                 pane_id,
                 text: "hello".into(),
                 keys: vec!["ctrl+h".into(), raw_key.clone()],
+                force: None,
             }),
         });
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -197,12 +197,20 @@ cli_params! {
 }
 
 cli_params! {
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
     pub struct AgentPromptParams => AgentPromptProjection {
         pub target: String => Field::new(String::new()).input(bindings::target()),
         pub text: String => Field::new(String::new()).input(bindings::text_position("text", "TEXT", 1).verbatim()),
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub wait: Option<AgentPromptWaitOptions> => Field::new(None).input(bindings::wait_presence()),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub queue: Option<bool> => Field::new(None).input(bindings::queue()),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub delivery_id: Option<String> => Field::new(None).input(bindings::delivery_id()),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub metadata: Option<BTreeMap<String, String>> => Field::new(None).input(bindings::metadata()),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub force: Option<bool> => Field::new(None).input(bindings::force()),
     }
 }
 

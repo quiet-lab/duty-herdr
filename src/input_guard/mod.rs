@@ -1,6 +1,6 @@
 mod liveness;
-mod outbox_state;
-mod store;
+mod prompt_outbox;
+pub(crate) mod store;
 
 use std::{
     collections::HashMap,
@@ -18,7 +18,7 @@ use crate::{
     pty::input_guard::{InputGuardBarriers, SyntheticInputGate},
 };
 
-use outbox_state::{unix_now_ms, OutboxState};
+use crate::outbox::{unix_now_ms, OutboxState};
 use store::{GuardRecord, GuardStore, GuardStoreInner, ReleasedTombstone};
 
 pub(crate) const GUARD_LIVENESS_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
@@ -82,12 +82,50 @@ impl InputGuardHub {
     }
 
     fn new(store: GuardStore) -> Self {
-        let guard_store = store.load();
+        let mut guard_store = store.load();
+        let outbox_root = store
+            .path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""))
+            .join("outbox");
+        let mut pane_ids: std::collections::BTreeSet<String> =
+            guard_store.panes.keys().cloned().collect();
+        if let Ok(entries) = std::fs::read_dir(&outbox_root) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    if let Some(pane_id) = entry.file_name().to_str() {
+                        pane_ids.insert(pane_id.to_owned());
+                    }
+                }
+            }
+        }
+        let mut outbox = HashMap::new();
+        for pane_id in pane_ids {
+            let empty = GuardRecord {
+                pane_id: pane_id.clone(),
+                ..GuardRecord::default()
+            };
+            let record = guard_store.panes.get(&pane_id).unwrap_or(&empty);
+            let state = OutboxState::load(
+                &pane_id,
+                record.saved_state_version,
+                record.state != InputGuardState::Released,
+                record.next_queue_seq,
+                &record.persisted,
+                &outbox_root,
+                true,
+            );
+            let next_queue_seq = state.lock().next_queue_seq;
+            if let Some(record) = guard_store.panes.get_mut(&pane_id) {
+                record.next_queue_seq = next_queue_seq;
+            }
+            outbox.insert(pane_id, Arc::new(state));
+        }
         Self {
             store,
             guard_store: Mutex::new(guard_store),
             registry: Mutex::new(HashMap::new()),
-            outbox: Mutex::new(HashMap::new()),
+            outbox: Mutex::new(outbox),
         }
     }
 
@@ -172,8 +210,12 @@ impl InputGuardHub {
             } else {
                 entry.barriers.deactivate(&record.guard_id, record.epoch);
             }
-            self.outbox_state(&pane_id, &record)
-                .set_guard_active(active);
+            let outbox = self.outbox_state(&pane_id, &record);
+            outbox.set_orphaned(false);
+            outbox.set_guard_active(active);
+        } else {
+            self.outbox_state_optional(&pane_id, None)
+                .set_orphaned(false);
         }
     }
 
@@ -194,6 +236,9 @@ impl InputGuardHub {
         self.lock_registry().remove(pane_id);
         if handoff {
             return;
+        }
+        if let Some(outbox) = self.lock_outbox().get(pane_id).cloned() {
+            outbox.set_orphaned(true);
         }
         let mut store = self.lock_store();
         let Some(record) = store.panes.get(pane_id) else {
@@ -219,13 +264,24 @@ impl InputGuardHub {
     }
 
     pub(crate) fn status(&self, pane_id: &str) -> Result<InputGuardStatus, GuardError> {
-        self.entry(pane_id)
+        let entry = self
+            .entry(pane_id)
             .ok_or_else(|| Self::capability_unavailable(pane_id))?;
         let mut store = self.lock_store();
         self.self_heal_read_locked(pane_id, &mut store);
         let record = store.panes.get(pane_id);
+        let structured_consumer = record
+            .is_some_and(|record| Self::consumer_live(record.active_consumer.as_ref(), &entry));
         let outbox = self.outbox_state_optional(pane_id, record);
-        let (state_version, _) = outbox.snapshot();
+        let inner = outbox.lock();
+        let state_version = inner.state_version;
+        let outbox_queued_count = inner
+            .items
+            .values()
+            .filter(|item| item.status == crate::api::schema::PromptDeliveryStatus::Queued)
+            .count()
+            .try_into()
+            .unwrap_or(u32::MAX);
         let guard = record.and_then(|record| {
             (record.state != InputGuardState::Released).then(|| Self::summary(record))
         });
@@ -233,9 +289,8 @@ impl InputGuardHub {
             supported: true,
             state_version,
             guard,
-            // TODO(B2): derive both values from durable outbox/consumer state.
-            outbox_queued_count: 0,
-            structured_consumer: false,
+            outbox_queued_count,
+            structured_consumer,
         })
     }
 
@@ -881,12 +936,29 @@ impl InputGuardHub {
         pane_id: &str,
         record: Option<&GuardRecord>,
     ) -> Arc<OutboxState> {
+        let empty = GuardRecord {
+            pane_id: pane_id.to_owned(),
+            ..GuardRecord::default()
+        };
+        let record = record.unwrap_or(&empty);
+        let root = self
+            .store
+            .path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""))
+            .join("outbox");
+        let orphaned = self.entry(pane_id).is_none();
         self.lock_outbox()
             .entry(pane_id.to_owned())
             .or_insert_with(|| {
-                Arc::new(OutboxState::new(
-                    record.map_or(0, |record| record.saved_state_version),
-                    record.is_some_and(|record| record.state != InputGuardState::Released),
+                Arc::new(OutboxState::load(
+                    pane_id,
+                    record.saved_state_version,
+                    record.state != InputGuardState::Released,
+                    record.next_queue_seq,
+                    &record.persisted,
+                    &root,
+                    orphaned,
                 ))
             })
             .clone()

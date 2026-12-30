@@ -367,6 +367,8 @@ crate::cli::projection::cli_params! {
         pub text: String => Field::new(String::new()).input(binding::joined("text", "TEXT")),
         #[serde(default, skip_serializing_if = "is_false")]
         pub submit: bool => Field::new(false),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub force: Option<bool> => Field::new(None).input(binding::force()),
     }
 }
 
@@ -375,6 +377,8 @@ crate::cli::projection::cli_params! {
     pub struct PaneSendKeysParams => PaneSendKeysProjection {
         pub pane_id: String => Field::new(String::new()).input(binding::pane_id()),
         pub keys: Vec<String> => Field::new(Vec::new()).input(binding::keys()),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub force: Option<bool> => Field::new(None).input(binding::force()),
     }
 }
 
@@ -386,6 +390,8 @@ crate::cli::projection::cli_params! {
         pub text: String => Field::new(String::new()).input(binding::joined("command", "COMMAND")),
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub keys: Vec<String> => Field::new(vec![String::from("Enter")]),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub force: Option<bool> => Field::new(None).input(binding::force()),
     }
 }
 

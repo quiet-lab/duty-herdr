@@ -1037,6 +1037,20 @@ mod tests {
     }
 
     #[test]
+    fn pane_projection_force_flag_on_all_synthetic_input_paths() {
+        for (name, method) in [
+            ("send-text", "pane.send_text"),
+            ("send-keys", "pane.send_keys"),
+            ("run", "pane.send_input"),
+        ] {
+            let json = serde_json::to_value(request(name, &["--force", "pane", "hello"]).unwrap())
+                .unwrap();
+            assert_eq!(json["method"], method);
+            assert_eq!(json["params"]["force"], true, "{name}: {json}");
+        }
+    }
+
+    #[test]
     fn pane_projection_resume_presence_and_metadata_patches() {
         for name in ["report-agent", "report-agent-session"] {
             for (suffix, expected) in [

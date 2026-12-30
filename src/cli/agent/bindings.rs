@@ -1,4 +1,5 @@
 use clap::{ArgGroup, ArgMatches, Command};
+use std::collections::BTreeMap;
 
 use crate::api::schema::agents::{
     AgentPromptProjection, AgentPromptWaitProjection, AgentReadProjection, AgentRenameProjection,
@@ -169,6 +170,40 @@ pub(crate) fn clear_name() -> Input<Option<String>> {
         *slot = None;
         Ok(())
     })
+}
+
+pub(crate) fn force() -> Input<Option<bool>> {
+    Input::flag("force", |slot, _| {
+        *slot = Some(true);
+        Ok(())
+    })
+    .help("Bypass the input guard and blocked-agent check with an audited synthetic write")
+}
+
+pub(crate) fn queue() -> Input<Option<bool>> {
+    Input::flag("queue", |slot, _| {
+        *slot = Some(true);
+        Ok(())
+    })
+    .configure(|arg| arg.requires("delivery-id"))
+    .help("Durably enqueue the prompt without writing bytes to the PTY")
+}
+
+pub(crate) fn delivery_id() -> Input<Option<String>> {
+    Input::value("delivery-id", "ID", |slot, value| {
+        *slot = Some(value.to_owned());
+        Ok(())
+    })
+    .help("Idempotency key for --queue")
+}
+
+pub(crate) fn metadata() -> Input<Option<BTreeMap<String, String>>> {
+    Input::<Option<BTreeMap<String, String>>>::value("metadata", "KEY=VALUE", |slot, value| {
+        let (key, value) = crate::cli::parse_env_assignment(value)?;
+        slot.get_or_insert_with(BTreeMap::new).insert(key, value);
+        Ok(())
+    })
+    .help("Attach string metadata to a queued prompt; repeat for more fields")
 }
 
 pub(crate) fn wait_presence() -> Input<Option<crate::api::schema::AgentPromptWaitOptions>> {

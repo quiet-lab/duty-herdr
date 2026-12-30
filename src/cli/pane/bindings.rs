@@ -177,6 +177,14 @@ pub(crate) fn keys() -> Input<Vec<String>> {
     .verbatim()
 }
 
+pub(crate) fn force() -> Input<Option<bool>> {
+    Input::flag("force", |slot, _| {
+        *slot = Some(true);
+        Ok(())
+    })
+    .help("Bypass the input guard with an audited synthetic write")
+}
+
 pub(crate) fn label() -> Field<Option<String>> {
     Field::new(None)
         .input(

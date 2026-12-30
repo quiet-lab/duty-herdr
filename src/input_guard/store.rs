@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::schema::InputGuardState;
+use crate::api::schema::{InputGuardState, PromptDeliveryStatus};
 
 pub(crate) const MAX_RELEASED_TOMBSTONES: usize = 2000;
 
@@ -21,25 +21,29 @@ pub(crate) struct ReleasedTombstone {
     pub released_at_ms: u64,
 }
 
-/// Durable consumer registration placeholder used by the B2 outbox RPC.
+/// Durable structured-consumer registration used by the prompt outbox RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ActiveConsumer {
     pub consumer_id: String,
     pub pid: u32,
     pub process_start_time: u64,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_file: Option<String>,
     pub terminal_id: String,
 }
 
-/// Compact terminal outbox receipt. B2 fills and enforces its retention limit.
+/// Compact terminal outbox receipt retained independently of per-item bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedTombstone {
     pub body_hash: String,
-    pub status: String,
+    pub status: PromptDeliveryStatus,
     pub entry_id: String,
     pub session_id: String,
     pub session_file: String,
     pub persisted_at: u64,
+    #[serde(default)]
+    pub queue_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +103,7 @@ impl GuardRecord {
             self.known_session_files.drain(..drain);
         }
         trim_tombstones(&mut self.released_tombstones);
+        trim_persisted(&mut self.persisted);
     }
 
     pub(crate) fn tombstone(&self, question_id: &str) -> Option<&ReleasedTombstone> {
@@ -113,6 +118,21 @@ pub(crate) fn trim_tombstones(tombstones: &mut Vec<ReleasedTombstone>) {
     if tombstones.len() > MAX_RELEASED_TOMBSTONES {
         let drain = tombstones.len() - MAX_RELEASED_TOMBSTONES;
         tombstones.drain(..drain);
+    }
+}
+
+pub(crate) const MAX_PERSISTED_TOMBSTONES: usize = 5000;
+
+pub(crate) fn trim_persisted(tombstones: &mut BTreeMap<String, PersistedTombstone>) {
+    while tombstones.len() > MAX_PERSISTED_TOMBSTONES {
+        let Some(oldest) = tombstones
+            .iter()
+            .min_by_key(|(delivery_id, tombstone)| (tombstone.persisted_at, *delivery_id))
+            .map(|(delivery_id, _)| delivery_id.clone())
+        else {
+            break;
+        };
+        tombstones.remove(&oldest);
     }
 }
 
@@ -216,6 +236,31 @@ mod tests {
         assert_eq!(record.next_queue_seq, 1);
         assert!(record.active_consumer.is_none());
         assert_eq!(record.question_tokens.len(), 1);
+    }
+
+    #[test]
+    fn persisted_receipts_are_bounded_to_five_thousand_newest() {
+        let mut record = GuardRecord::default();
+        for sequence in 0..=MAX_PERSISTED_TOMBSTONES as u64 {
+            record.persisted.insert(
+                format!("delivery-{sequence}"),
+                PersistedTombstone {
+                    body_hash: "hash".into(),
+                    status: PromptDeliveryStatus::Persisted,
+                    entry_id: "entry".into(),
+                    session_id: "session".into(),
+                    session_file: "session.jsonl".into(),
+                    persisted_at: sequence,
+                    queue_seq: sequence,
+                },
+            );
+        }
+        record.normalize();
+        assert_eq!(record.persisted.len(), MAX_PERSISTED_TOMBSTONES);
+        assert!(!record.persisted.contains_key("delivery-0"));
+        assert!(record
+            .persisted
+            .contains_key(&format!("delivery-{MAX_PERSISTED_TOMBSTONES}")));
     }
 
     #[test]
