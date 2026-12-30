@@ -424,7 +424,8 @@ fn handle_connection_with_stop(
             write_text_line_allow_disconnect(&mut stream, &response)
         }
         Method::PaneInputGuardClear(params) => {
-            let response = input_guard::clear(input_guard_hub, request_id, params);
+            let peer_pid = crate::platform::local_stream_peer_pid(&stream);
+            let response = input_guard::clear(input_guard_hub, request_id, params, peer_pid);
             write_text_line_allow_disconnect(&mut stream, &response)
         }
         Method::AgentPromptStatus(params) => {

@@ -443,7 +443,9 @@ impl InputGuardHub {
         // The local CLI uses owner_pid = 0 for its explicit operator path. It
         // may reconcile only a dead owner; live foreign guards still require clear.
         let operator = params.owner_pid == 0;
-        if !operator {
+        if operator {
+            Self::validate_operator_caller(&entry, peer_pid)?;
+        } else {
             self.validate_caller(&entry, params.owner_pid, peer_pid)?;
         }
         let store = self.lock_store();
@@ -734,6 +736,7 @@ impl InputGuardHub {
     pub(crate) fn clear(
         &self,
         params: PaneInputGuardClearParams,
+        peer_pid: Option<u32>,
     ) -> Result<InputGuardReleaseResult, GuardError> {
         if params.audit_reason.trim().is_empty() {
             return Err(GuardError::invalid("audit_reason must not be empty"));
@@ -741,6 +744,7 @@ impl InputGuardHub {
         let entry = self
             .entry(&params.pane_id)
             .ok_or_else(|| Self::capability_unavailable(&params.pane_id))?;
+        Self::validate_operator_caller(&entry, peer_pid)?;
         tracing::warn!(
             pane_id = params.pane_id,
             reason = params.audit_reason,
@@ -833,6 +837,24 @@ impl InputGuardHub {
             inner.owner_start_time = record.owner_start_time;
             inner.active_questions = record.active_questions.clone();
         });
+    }
+
+    fn validate_operator_caller(
+        entry: &PaneGuardEntry,
+        peer_pid: Option<u32>,
+    ) -> Result<(), GuardError> {
+        let Some(peer_pid) = peer_pid else {
+            // Platforms without peer credentials retain the local-socket trust boundary.
+            return Ok(());
+        };
+        let peer_start_time = liveness::owner_start_time(peer_pid).unwrap_or(0);
+        if liveness::pid_in_pane(entry.shell_pid, peer_pid, peer_start_time) {
+            return Err(GuardError::new(
+                "input_guard_forbidden",
+                "caller runs inside the guarded pane; run the operator command from another terminal",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_caller(
@@ -1448,6 +1470,61 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.code, "input_guard_owner_mismatch");
+        assert!(!fixture.gate.is_closed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_paths_reject_pane_caller_and_allow_external_clear() {
+        let fixture = Fixture::new();
+        fixture.acquire("q", "t");
+        let clear_params = || PaneInputGuardClearParams {
+            pane_id: "p_1".into(),
+            audit_reason: "unit test".into(),
+        };
+        let pid = std::process::id();
+        let error = fixture.hub.clear(clear_params(), Some(pid)).unwrap_err();
+        assert_eq!(error.code, "input_guard_forbidden");
+        assert!(fixture.gate.is_closed());
+
+        let error = fixture
+            .hub
+            .release(
+                PaneInputGuardReleaseParams {
+                    pane_id: "p_1".into(),
+                    question_id: Some("q".into()),
+                    guard_id: Some("guard".into()),
+                    owner_pid: 0,
+                    reconcile_stale: Some(true),
+                    question_token: None,
+                },
+                Some(pid),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "input_guard_forbidden");
+        assert_eq!(fixture.gate.snapshot().active_questions.len(), 1);
+        assert!(fixture.gate.is_closed());
+
+        let released = fixture.hub.clear(clear_params(), Some(1)).unwrap();
+        assert_eq!(released.state, InputGuardState::Released);
+        assert!(!fixture.gate.is_closed());
+    }
+
+    #[test]
+    fn operator_clear_allows_missing_peer_pid() {
+        let fixture = Fixture::new();
+        fixture.acquire("q", "t");
+        let released = fixture
+            .hub
+            .clear(
+                PaneInputGuardClearParams {
+                    pane_id: "p_1".into(),
+                    audit_reason: "unit test".into(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(released.state, InputGuardState::Released);
         assert!(!fixture.gate.is_closed());
     }
 

@@ -102,8 +102,9 @@ pub(super) fn clear(
     hub: &Arc<InputGuardHub>,
     id: String,
     params: PaneInputGuardClearParams,
+    peer_pid: Option<u32>,
 ) -> String {
-    match hub.clear(params) {
+    match hub.clear(params, peer_pid) {
         Ok(result) => encode_success(id, released(result)),
         Err(err) => error(id, err),
     }

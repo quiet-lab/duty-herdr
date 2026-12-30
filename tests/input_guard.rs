@@ -131,17 +131,38 @@ fn pane_process_guard_rpc_fencing_gate_and_wire_validation() {
 const HOLD_GUARD_SCRIPT: &str = r#"
 import json, os, socket, sys, time
 socket_path, pane_id, marker = sys.argv[1:]
-with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-    client.connect(socket_path)
-    request = {"id": "hold", "method": "pane.input_guard.acquire", "params": {
-        "pane_id": pane_id, "scope_key": "scope", "question_id": "held",
-        "guard_id": "held-guard", "owner_pid": os.getpid(), "question_token": "held-token"
-    }}
-    client.sendall((json.dumps(request) + "\n").encode())
-    response = b""
-    while not response.endswith(b"\n"):
-        response += client.recv(65536)
-    assert json.loads(response)["result"]["state"] == "active"
+next_id = 0
+
+def call(method, params):
+    global next_id
+    next_id += 1
+    request_id = "hold-" + str(next_id)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.connect(socket_path)
+        request = {"id": request_id, "method": method, "params": params}
+        client.sendall((json.dumps(request) + "\n").encode())
+        response = b""
+        while not response.endswith(b"\n"):
+            response += client.recv(65536)
+    return json.loads(response)
+
+acquired = call("pane.input_guard.acquire", {
+    "pane_id": pane_id, "scope_key": "scope", "question_id": "held",
+    "guard_id": "held-guard", "owner_pid": os.getpid(), "question_token": "held-token"
+})
+assert acquired["result"]["state"] == "active"
+inside_clear = call("pane.input_guard.clear", {
+    "pane_id": pane_id, "audit_reason": "attempt from guarded pane"
+})
+assert inside_clear["error"]["code"] == "input_guard_forbidden"
+inside_operator_release = call("pane.input_guard.release", {
+    "pane_id": pane_id, "question_id": "held", "guard_id": "held-guard",
+    "owner_pid": 0, "reconcile_stale": True
+})
+assert inside_operator_release["error"]["code"] == "input_guard_forbidden"
+status = call("pane.input_guard.status", {"pane_id": pane_id})
+assert status["result"]["guard"]["state"] == "active"
+assert status["result"]["guard"]["active_questions"] == ["held"]
 with open(marker, "w") as output:
     output.write(str(os.getpid()))
 time.sleep(30)
