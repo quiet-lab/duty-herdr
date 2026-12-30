@@ -317,7 +317,8 @@ impl InputGuardBarriers {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        receiver.is_none_or(|receiver| receiver.recv_timeout(timeout).is_ok())
+        // Without the matching receiver there is no FIFO acknowledgement to confirm.
+        receiver.is_some_and(|receiver| receiver.recv_timeout(timeout).is_ok())
     }
 }
 
@@ -460,6 +461,12 @@ mod tests {
         let restore = std::fs::read_to_string(root.join("src/persist/restore.rs")).unwrap();
         let test_module = restore.split("#[cfg(test)]\nmod tests {").nth(1).unwrap();
         assert_eq!(test_module.matches(".try_send_bytes(").count(), 2);
+    }
+
+    #[test]
+    fn missing_writer_barrier_receiver_is_not_confirmed() {
+        let barriers = InputGuardBarriers::noop();
+        assert!(!barriers.writer_barrier_confirmed(Duration::ZERO));
     }
 
     #[test]

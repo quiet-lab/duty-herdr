@@ -859,9 +859,17 @@ impl PtyIoActorRunner {
         synthetic_blocked_now(origin, gate_epoch, &inner)
     }
 
-    fn reject_command_in_flight(command: PtyIoDataCommand) {
-        if let PtyIoDataCommand::SubmitUserInput { reply, .. } = command {
-            let _ = reply.send(Err(guard_cancelled_inflight_error()));
+    fn reject_command_in_flight(&self, command: PtyIoDataCommand) {
+        match command {
+            PtyIoDataCommand::SubmitUserInput { reply, .. } => {
+                let _ = reply.send(Err(guard_cancelled_inflight_error()));
+            }
+            PtyIoDataCommand::WriteUserInput { .. } => {
+                debug!(
+                    pane = self.pane_id,
+                    "discarded gated fire-and-forget PTY user input"
+                );
+            }
         }
     }
 
@@ -917,7 +925,7 @@ impl PtyIoActorRunner {
             };
             match next {
                 Ok(command) if self.command_blocked(&command) => {
-                    Self::reject_command_in_flight(command);
+                    self.reject_command_in_flight(command);
                     self.cancel_active_submission_by_guard();
                     break;
                 }
@@ -965,7 +973,7 @@ impl PtyIoActorRunner {
     fn handle_data_command(&mut self, command: PtyIoDataCommand) -> bool {
         self.cancel_active_submission_by_guard();
         if self.command_blocked(&command) {
-            Self::reject_command_in_flight(command);
+            self.reject_command_in_flight(command);
             return false;
         }
         match command {
@@ -1154,7 +1162,7 @@ impl PtyIoActorRunner {
             };
             if blocked {
                 debug!(pane = self.pane_id, "discarded gated queued PTY command");
-                Self::reject_command_in_flight(command);
+                self.reject_command_in_flight(command);
             } else {
                 retained.push_back(command);
             }
