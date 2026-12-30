@@ -646,6 +646,94 @@ fn persisted_ack_is_validated_idempotent_and_irreversible() {
 }
 
 #[test]
+fn persisted_ack_upgrades_an_in_memory_delivery() {
+    let fixture = Fixture::new();
+    fixture.enqueue("one", "first");
+    fixture.register("consumer", "session");
+    let item = fixture.next("consumer", "session").item.unwrap();
+    let in_memory = fixture
+        .ack(
+            "one",
+            "first",
+            false,
+            "consumer",
+            "session",
+            Some(item.lease_generation),
+            "entry",
+        )
+        .unwrap();
+    assert_eq!(in_memory.status, PromptDeliveryStatus::InMemory);
+    assert_eq!(in_memory.already_acknowledged, None);
+
+    // The JSONL line reaches disk later, so the pump re-sends the same delivery
+    // with `persisted: true`. It must be accepted even though the delivery was
+    // already acknowledged as `in_memory`, and it must not depend on the
+    // current consumer issuance (the asset may have re-registered meanwhile).
+    let upgraded = fixture
+        .hub
+        .prompt_ack(AgentPromptAckParams {
+            pane_id: "p_1".into(),
+            delivery_id: "one".into(),
+            body_hash: body_hash("first"),
+            persisted: true,
+            session_id: "session".into(),
+            session_file: Some("session.jsonl".into()),
+            entry_id: "entry".into(),
+            consumer_id: Some("stale-consumer".into()),
+            lease_generation: Some(item.lease_generation + 1),
+        })
+        .unwrap();
+    assert_eq!(upgraded.status, PromptDeliveryStatus::Persisted);
+    assert_eq!(upgraded.already_acknowledged, None);
+    assert!(!inner_path(&fixture, item.queue_seq).exists());
+
+    // Repeating the persisted ack is idempotent.
+    let repeated = fixture
+        .ack(
+            "one",
+            "first",
+            true,
+            "consumer",
+            "session",
+            Some(item.lease_generation),
+            "entry",
+        )
+        .unwrap();
+    assert_eq!(repeated.status, PromptDeliveryStatus::Persisted);
+    assert_eq!(repeated.already_acknowledged, Some(true));
+    assert_eq!(repeated.state_version, upgraded.state_version);
+
+    // `persisted` is irreversible: a later in_memory ack cannot downgrade it.
+    let downgrade = fixture
+        .ack(
+            "one",
+            "first",
+            false,
+            "consumer",
+            "session",
+            Some(item.lease_generation),
+            "entry",
+        )
+        .unwrap();
+    assert_eq!(downgrade.status, PromptDeliveryStatus::Persisted);
+
+    let status = fixture
+        .hub
+        .prompt_status(AgentPromptStatusParams {
+            pane_id: Some("p_1".into()),
+            delivery_id: Some("one".into()),
+        })
+        .unwrap();
+    assert_eq!(
+        status.entry.unwrap().status,
+        PromptDeliveryStatus::Persisted
+    );
+    assert_eq!(status.counts.queued, 0);
+    assert_eq!(status.counts.inflight, 0);
+    assert_eq!(status.counts.in_memory, 0);
+}
+
+#[test]
 fn ack_rejects_empty_entry_and_session_ids() {
     let fixture = Fixture::new();
     fixture.enqueue("one", "first");
