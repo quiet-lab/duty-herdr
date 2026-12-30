@@ -300,7 +300,7 @@ impl InputGuardHub {
         &self,
         params: PaneInputGuardAcquireParams,
         peer_pid: Option<u32>,
-        adopt: bool,
+        _adopt: bool,
     ) -> Result<InputGuardAcquireResult, GuardError> {
         Self::validate_acquire(&params)?;
         let entry = self
@@ -308,19 +308,17 @@ impl InputGuardHub {
             .ok_or_else(|| Self::capability_unavailable(&params.pane_id))?;
         let caller_start = self.validate_caller(&entry, params.owner_pid, peer_pid)?;
         let mut store = self.lock_store();
-        if !adopt {
-            if let Some(record) = store.panes.get(&params.pane_id) {
-                if let Some(tombstone) = record.tombstone(&params.question_id) {
-                    return Ok(InputGuardAcquireResult {
-                        guard_id: tombstone.guard_id.clone(),
-                        epoch: record.epoch,
-                        state: InputGuardState::Released,
-                        already_released: true,
-                        adopted: None,
-                        barrier_confirmed: false,
-                        question_token: None,
-                    });
-                }
+        if let Some(record) = store.panes.get(&params.pane_id) {
+            if let Some(tombstone) = record.tombstone(&params.question_id) {
+                return Ok(InputGuardAcquireResult {
+                    guard_id: tombstone.guard_id.clone(),
+                    epoch: record.epoch,
+                    state: InputGuardState::Released,
+                    already_released: true,
+                    adopted: None,
+                    barrier_confirmed: false,
+                    question_token: None,
+                });
             }
         }
 
@@ -361,15 +359,7 @@ impl InputGuardHub {
         let new_owner = previous
             .as_ref()
             .is_none_or(|record| record.state == InputGuardState::Released);
-        let mut changed = if adopt {
-            let before = record.released_tombstones.len();
-            record
-                .released_tombstones
-                .retain(|tombstone| tombstone.question_id != params.question_id);
-            before != record.released_tombstones.len()
-        } else {
-            false
-        };
+        let mut changed = false;
         if new_owner || adopted {
             if new_owner {
                 record.active_questions.clear();
@@ -1202,10 +1192,11 @@ mod tests {
     }
 
     #[test]
-    fn explicit_adopt_replaces_tombstone_atomically() {
+    fn explicit_adopt_honors_tombstone_without_closing_gate() {
         let fixture = Fixture::new();
         fixture.acquire("q", "t1");
         fixture.release("q", Some("t1")).unwrap();
+        let write_epoch = fixture.gate.snapshot().write_epoch;
         let adopted = fixture
             .hub
             .acquire(
@@ -1221,11 +1212,18 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert!(!adopted.already_released);
-        let confirmed = fixture.acquire("q", "t3");
-        assert!(!confirmed.already_released);
-        assert_eq!(confirmed.state, InputGuardState::Active);
-        fixture.release("q", Some("t3")).unwrap();
+        assert!(adopted.already_released);
+        assert_eq!(adopted.state, InputGuardState::Released);
+        assert!(!adopted.barrier_confirmed);
+        assert!(!fixture.gate.is_closed());
+        assert_eq!(fixture.gate.snapshot().write_epoch, write_epoch);
+        assert!(fixture.hub.lock_store().panes["p_1"]
+            .tombstone("q")
+            .is_some());
+
+        let late_acquire = fixture.acquire("q", "t3");
+        assert!(late_acquire.already_released);
+        assert!(!fixture.gate.is_closed());
     }
 
     #[test]
