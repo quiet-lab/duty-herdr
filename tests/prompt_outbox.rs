@@ -285,6 +285,139 @@ with open(output_path, "w") as output:
     json.dump({"ok": True, "queue_seq": queued["result"]["queue_seq"], "elapsed": elapsed}, output)
 "#;
 
+const REHYDRATE_SCRIPT: &str = r#"
+import json, os, socket, sys
+socket_path, pane_id, output_path = sys.argv[1:]
+next_id = 0
+
+def call(method, params):
+    global next_id
+    next_id += 1
+    request_id = "rehydrate-" + str(next_id)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.connect(socket_path)
+        request = {"id": request_id, "method": method, "params": params}
+        client.sendall((json.dumps(request) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            data += client.recv(65536)
+    response = json.loads(data)
+    assert "error" not in response, response
+    return response["result"]
+
+call("agent.prompt_consumer_register", {
+    "pane_id": pane_id, "consumer_id": "restart-consumer", "pid": os.getpid(),
+    "session_id": "restart-session", "session_file": "restart.jsonl"
+})
+for delivery_id, text in [("memory", "memory body"), ("flight", "flight body")]:
+    call("agent.prompt", {
+        "target": pane_id, "text": text, "queue": True, "delivery_id": delivery_id
+    })
+first = call("agent.prompt_next", {
+    "pane_id": pane_id, "consumer_id": "restart-consumer", "session_id": "restart-session"
+})["item"]
+assert first["delivery_id"] == "memory"
+call("agent.prompt_ack", {
+    "pane_id": pane_id, "delivery_id": "memory", "body_hash": first["body_hash"],
+    "persisted": False, "session_id": "restart-session", "session_file": "restart.jsonl",
+    "entry_id": "memory-entry", "consumer_id": "restart-consumer",
+    "lease_generation": first["lease_generation"]
+})
+second = call("agent.prompt_next", {
+    "pane_id": pane_id, "consumer_id": "restart-consumer", "session_id": "restart-session"
+})["item"]
+assert second["delivery_id"] == "flight"
+with open(output_path, "w") as output:
+    json.dump({"memory": first, "flight": second}, output)
+"#;
+
+#[test]
+fn server_restart_rehydrates_in_memory_and_inflight_items() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+    let script = base.join("rehydrate_client.py");
+    let output = base.join("rehydrate-result.json");
+    let mut herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+    let created = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--cwd", base.to_str().unwrap()],
+    );
+    let pane_id = created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(&script, REHYDRATE_SCRIPT).unwrap();
+    let run = run_cli(
+        &socket_path,
+        &[
+            "pane",
+            "run",
+            &pane_id,
+            "python3",
+            script.to_str().unwrap(),
+            socket_path.to_str().unwrap(),
+            &pane_id,
+            output.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !output.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(output.exists(), "rehydrate setup did not finish");
+
+    let stopped = run_cli(&socket_path, &["server", "stop"]);
+    assert!(stopped.status.success());
+    let pid = herdr.child.process_id();
+    let exit_status = herdr.child.wait().unwrap();
+    unregister_spawned_herdr_pid(pid);
+    assert!(exit_status.success());
+    drop(herdr);
+
+    let restarted = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+    let directory = config_home
+        .join(app_dir_name())
+        .join("input-guard-state-v1")
+        .join("outbox")
+        .join(&pane_id);
+    let mut items = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            assert_eq!(
+                path.extension().and_then(|value| value.to_str()),
+                Some("json")
+            );
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()
+        })
+        .collect::<Vec<_>>();
+    items.sort_by_key(|item| item["queue_seq"].as_u64().unwrap());
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["delivery_id"], "memory");
+    assert_eq!(items[0]["text"], "memory body");
+    assert_eq!(items[1]["delivery_id"], "flight");
+    for item in items {
+        assert_eq!(item["status"], "queued");
+        assert_eq!(item["reservation_expires_at"], 0);
+        assert_eq!(item["consumer_id"], serde_json::Value::Null);
+        assert!(item["previous_session_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path == "restart.jsonl"));
+    }
+    cleanup_spawned_herdr(restarted, base);
+}
+
 #[test]
 fn prompt_outbox_rpc_durability_flow_and_versioned_wait() {
     let base = unique_test_dir();
