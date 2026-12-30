@@ -923,7 +923,7 @@ impl App {
     }
 
     pub(crate) fn sync_focus_events(&mut self) {
-        self.sync_focus_events_with_origin(None, crate::pty::input_guard::InputOrigin::UserAttach);
+        self.sync_focus_events_with_origin(None);
     }
 
     pub(crate) fn accept_current_focus_without_events(&mut self) {
@@ -978,11 +978,12 @@ impl App {
         }
     }
 
-    fn sync_focus_events_with_origin(
-        &mut self,
-        outer_event: Option<crate::ghostty::FocusEvent>,
-        origin: crate::pty::input_guard::InputOrigin,
-    ) {
+    fn sync_focus_events_with_origin(&mut self, outer_event: Option<crate::ghostty::FocusEvent>) {
+        let origin = if outer_event.is_some() {
+            crate::pty::input_guard::InputOrigin::UserAttach
+        } else {
+            crate::pty::input_guard::InputOrigin::Synthetic
+        };
         let current_focus = self.state.active.and_then(|idx| {
             self.state
                 .workspaces

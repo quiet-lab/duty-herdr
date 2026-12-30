@@ -2682,16 +2682,60 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"forced"));
     }
 
-    #[tokio::test]
-    async fn api_pane_focus_succeeds_without_synthetic_focus_bytes() {
+    fn app_with_focus_reporting_runtime(
+        closed: bool,
+    ) -> (App, String, tokio::sync::mpsc::Receiver<bytes::Bytes>) {
         let (mut app, pane_id) = app_with_test_workspace();
         let internal_pane_id = app.state.workspaces[0].tabs[0].root_pane;
-        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
-        runtime.input_gate().update(|inner| inner.closed = true);
+        let (runtime, rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80,
+                24,
+                0,
+                b"\x1b[?1004h",
+                8,
+            );
+        runtime.input_gate().update(|inner| inner.closed = closed);
         app.state.insert_test_runtime(internal_pane_id, runtime);
+        app.last_focus = None;
+        (app, pane_id, rx)
+    }
+
+    #[tokio::test]
+    async fn api_pane_focus_suppresses_state_driven_bytes_when_guard_is_closed() {
+        let (mut app, pane_id, mut rx) = app_with_focus_reporting_runtime(true);
         let response = app.handle_pane_focus("req".into(), PaneTarget { pane_id });
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert!(matches!(success.result, ResponseResult::PaneInfo { .. }));
+
+        app.sync_focus_events();
+
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_focus_writes_state_driven_bytes_when_guard_is_open() {
+        let (mut app, pane_id, mut rx) = app_with_focus_reporting_runtime(false);
+        let response = app.handle_pane_focus("req".into(), PaneTarget { pane_id });
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(success.result, ResponseResult::PaneInfo { .. }));
+
+        app.sync_focus_events();
+
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x1b[I"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn outer_focus_event_writes_user_attach_bytes_when_guard_is_closed() {
+        let (mut app, pane_id, mut rx) = app_with_focus_reporting_runtime(true);
+        let response = app.handle_pane_focus("req".into(), PaneTarget { pane_id });
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(success.result, ResponseResult::PaneInfo { .. }));
+
+        app.sync_focus_events_with_origin(Some(crate::ghostty::FocusEvent::Gained));
+
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x1b[I"));
         assert!(rx.try_recv().is_err());
     }
 
