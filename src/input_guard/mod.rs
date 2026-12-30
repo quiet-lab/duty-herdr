@@ -323,12 +323,19 @@ impl InputGuardHub {
         }
 
         let previous = store.panes.get(&params.pane_id).cloned();
-        let old_active = previous.as_ref().is_some_and(|record| {
-            record.state == InputGuardState::Active
-                && record.terminal_id == entry.terminal_id
-                && liveness::owner_alive(record)
+        let old_owner_alive = previous.as_ref().is_some_and(|record| {
+            record.state != InputGuardState::Released && liveness::owner_alive(record)
         });
+        let old_active = previous
+            .as_ref()
+            .is_some_and(|record| record.state == InputGuardState::Active && old_owner_alive);
         if let Some(record) = previous.as_ref() {
+            if old_owner_alive && record.terminal_id != entry.terminal_id {
+                return Err(GuardError::new(
+                    "input_guard_owner_alive",
+                    "the input guard is owned by a live process from another terminal",
+                ));
+            }
             if old_active && record.owner_pid != params.owner_pid {
                 return Err(GuardError::new(
                     "input_guard_owner_alive",
@@ -374,17 +381,16 @@ impl InputGuardHub {
             record.guard_id = params.guard_id.clone();
             changed = true;
         } else {
-            changed |= record.active_questions.insert(params.question_id.clone())
-                || record.question_tokens.get(&params.question_id)
-                    != params.question_token.as_ref();
+            let token_changed = params.question_token.as_ref().is_some_and(|token| {
+                record.question_tokens.get(&params.question_id) != Some(token)
+            });
+            changed |= record.active_questions.insert(params.question_id.clone()) || token_changed;
         }
         record.active_questions.insert(params.question_id.clone());
         if let Some(token) = params.question_token.as_ref() {
             record
                 .question_tokens
                 .insert(params.question_id.clone(), token.clone());
-        } else {
-            record.question_tokens.remove(&params.question_id);
         }
         record.state = InputGuardState::Active;
         record.normalize();
@@ -1232,6 +1238,33 @@ mod tests {
     }
 
     #[test]
+    fn acquire_without_token_preserves_recorded_token_for_fencing() {
+        let fixture = Fixture::new();
+        fixture.acquire("q", "t1");
+        fixture
+            .hub
+            .acquire(
+                PaneInputGuardAcquireParams {
+                    pane_id: "p_1".into(),
+                    scope_key: "scope".into(),
+                    question_id: "q".into(),
+                    guard_id: "guard".into(),
+                    owner_pid: std::process::id(),
+                    question_token: None,
+                },
+                Some(std::process::id()),
+                false,
+            )
+            .unwrap();
+
+        let error = fixture.release("q", Some("foreign")).unwrap_err();
+        assert_eq!(error.code, "input_guard_stale");
+        assert!(fixture.gate.is_closed());
+        assert_eq!(fixture.gate.snapshot().active_questions.len(), 1);
+        fixture.release("q", Some("t1")).unwrap();
+    }
+
+    #[test]
     fn idempotent_acquire_does_not_rewrite_sidecar_or_version() {
         let fixture = Fixture::new();
         let initial_version = fixture.hub.status("p_1").unwrap().state_version;
@@ -1475,6 +1508,64 @@ mod tests {
         let store = fixture.hub.lock_store();
         assert!(store.panes["p_1"].tombstone("q1").is_some());
         assert!(store.panes["p_1"].tombstone("q2").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_owner_cannot_be_displaced_after_terminal_change() {
+        let fixture = Fixture::new();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        fixture
+            .hub
+            .acquire(
+                PaneInputGuardAcquireParams {
+                    pane_id: "p_1".into(),
+                    scope_key: "scope".into(),
+                    question_id: "q".into(),
+                    guard_id: "guard".into(),
+                    owner_pid: child_pid,
+                    question_token: Some("child-token".into()),
+                },
+                Some(child_pid),
+                false,
+            )
+            .unwrap();
+        fixture.hub.register(
+            "p_1".into(),
+            "new-terminal".into(),
+            fixture.gate.clone(),
+            InputGuardBarriers::noop(),
+            std::process::id(),
+        );
+
+        let error = fixture
+            .hub
+            .acquire(
+                PaneInputGuardAcquireParams {
+                    pane_id: "p_1".into(),
+                    scope_key: "scope".into(),
+                    question_id: "q2".into(),
+                    guard_id: "guard".into(),
+                    owner_pid: std::process::id(),
+                    question_token: Some("new-token".into()),
+                },
+                Some(std::process::id()),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "input_guard_owner_alive");
+        assert!(fixture.gate.is_closed());
+        let record = fixture.hub.lock_store().panes["p_1"].clone();
+        assert_eq!(record.owner_pid, child_pid);
+        assert_eq!(record.active_questions.len(), 1);
+        assert!(record.active_questions.contains("q"));
+
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
