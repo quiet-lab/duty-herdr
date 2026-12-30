@@ -1955,6 +1955,12 @@ pub fn process_start_token(pid: u32) -> Option<u64> {
     ProcessIdentity::open(pid)?.creation_time()
 }
 
+/// Whether the exact process generation is still running.
+pub fn process_matches_start_token(pid: u32, start_token: u64) -> bool {
+    ProcessIdentity::open(pid)
+        .is_some_and(|identity| identity.running() && identity.creation_time() == Some(start_token))
+}
+
 /// Returns `pid` while that same process, matched by its creation time, is
 /// still running for the pane shell `shell_pid`. Windows has no job control,
 /// so the process stands in for its own group.

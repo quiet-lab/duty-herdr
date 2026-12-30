@@ -673,6 +673,12 @@ pub fn process_start_token(pid: u32) -> Option<u64> {
     process_job_stat(pid).map(|stat| stat.start_time)
 }
 
+/// Whether the exact process generation is still running (not a zombie).
+pub fn process_matches_start_token(pid: u32, start_token: u64) -> bool {
+    process_job_stat(pid)
+        .is_some_and(|stat| stat.start_time == start_token && !matches!(stat.state, 'Z' | 'X'))
+}
+
 /// Process group of `pid` while that same process, matched by its start
 /// token, is alive in the terminal session of the pane shell `shell_pid`.
 /// A stopped or backgrounded job still counts.

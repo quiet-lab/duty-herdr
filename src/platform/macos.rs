@@ -932,6 +932,13 @@ pub fn process_start_token(pid: u32) -> Option<u64> {
     process_bsdinfo(pid).map(|info| bsdinfo_start_token(&info))
 }
 
+/// Whether the exact process generation is still running (not a zombie).
+pub fn process_matches_start_token(pid: u32, start_token: u64) -> bool {
+    process_bsdinfo(pid).is_some_and(|info| {
+        info.pbi_status != libc::SZOMB && bsdinfo_start_token(&info) == start_token
+    })
+}
+
 /// Process group of `pid` while that same process, matched by its start
 /// token, is alive on the terminal of the pane shell `shell_pid`. A stopped or
 /// backgrounded job still counts.

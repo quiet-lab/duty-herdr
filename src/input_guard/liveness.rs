@@ -3,7 +3,7 @@ use crate::input_guard::store::GuardRecord;
 /// A process is the recorded owner only while both its pid and OS start token
 /// match. This makes pid reuse indistinguishable from process exit.
 pub(crate) fn owner_alive(record: &GuardRecord) -> bool {
-    crate::platform::process_start_token(record.owner_pid) == Some(record.owner_start_time)
+    crate::platform::process_matches_start_token(record.owner_pid, record.owner_start_time)
 }
 
 pub(crate) fn owner_start_time(owner_pid: u32) -> Option<u64> {
@@ -30,6 +30,29 @@ mod tests {
             ..GuardRecord::default()
         };
         assert!(!owner_alive(&record));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zombie_owner_is_dead_even_before_reaping() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let token = owner_start_time(pid).unwrap();
+        child.kill().unwrap();
+        let record = GuardRecord {
+            owner_pid: pid,
+            owner_start_time: token,
+            ..GuardRecord::default()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while owner_alive(&record) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!owner_alive(&record));
+        child.wait().unwrap();
     }
 
     #[test]
