@@ -341,3 +341,52 @@ fn opencode_reinstall_config_errors_do_not_change_previous_files() {
     assert!(!config_home.join("opencode").exists());
     cleanup_test_base(&base);
 }
+
+#[test]
+fn pi_v11_upgrade_installs_the_outbox_pump_asset() {
+    let base = unique_test_dir();
+    let home = base.join("home");
+    let config_home = base.join("config");
+    let state_home = base.join("state");
+    let runtime_dir = base.join("runtime");
+    fs::create_dir_all(home.join(".pi/agent/extensions")).unwrap();
+    fs::create_dir_all(&runtime_dir).unwrap();
+    register_runtime_dir(&runtime_dir);
+    let extension = home.join(".pi/agent/extensions/herdr-agent-state.ts");
+
+    install(&home, &config_home, &state_home, &runtime_dir, "pi");
+    let asset = fs::read_to_string(&extension).unwrap();
+    assert!(asset.contains("// HERDR_INTEGRATION_ID=pi\n// HERDR_INTEGRATION_VERSION=11\n"));
+    for method in [
+        "agent.prompt_status",
+        "agent.prompt_consumer_register",
+        "agent.prompt_next",
+        "agent.prompt_ack",
+        "agent.prompt_nack",
+        "agent.prompt_wait",
+    ] {
+        assert!(asset.contains(method), "v11 asset carries {method}");
+    }
+    assert!(asset.contains("herdr:ask_user_protection_ready"));
+    assert!(asset.contains("const PROMPT_CUSTOM_TYPE = \"herdr.agent.prompt\";"));
+    assert!(asset.contains("customType: PROMPT_CUSTOM_TYPE"));
+    assert!(asset.contains("HERDR_INTEGRATION_VERSION=11"));
+    let current = status(&home, &config_home, &state_home, &runtime_dir);
+    assert!(current.contains("pi: current (v11)"));
+    assert!(
+        !current.contains("omp: current (v11)"),
+        "other agents keep their versions"
+    );
+
+    // A v10 install is reported as outdated and the upgrade restores v11.
+    write_version(&extension, 10);
+    let outdated = status(&home, &config_home, &state_home, &runtime_dir);
+    assert!(outdated.contains("pi: outdated (v10 < v11)"));
+    install(&home, &config_home, &state_home, &runtime_dir, "pi");
+    assert!(fs::read_to_string(&extension)
+        .unwrap()
+        .contains("// HERDR_INTEGRATION_VERSION=11"));
+    assert!(status(&home, &config_home, &state_home, &runtime_dir).contains("pi: current (v11)"));
+
+    cleanup_test_base(&base);
+}
