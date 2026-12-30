@@ -473,6 +473,11 @@ impl InputGuardHub {
             && previous.terminal_id == entry.terminal_id
             && liveness::owner_alive(&previous);
         let same_owner = previous.owner_pid == params.owner_pid;
+        if owner_alive && params.question_id.is_none() {
+            return Err(GuardError::invalid(
+                "question_id: null is only allowed when the recorded owner is dead",
+            ));
+        }
         if owner_alive && !same_owner {
             return Err(GuardError::new(
                 "input_guard_owner_alive",
@@ -1414,6 +1419,62 @@ mod tests {
             .unwrap();
         assert_eq!(release.state, InputGuardState::Released);
         assert!(!fixture.gate.is_closed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn null_question_release_requires_dead_recorded_owner() {
+        let fixture = Fixture::new();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        for (question, token) in [("q1", "t1"), ("q2", "t2")] {
+            fixture
+                .hub
+                .acquire(
+                    PaneInputGuardAcquireParams {
+                        pane_id: "p_1".into(),
+                        scope_key: "scope".into(),
+                        question_id: question.into(),
+                        guard_id: "guard".into(),
+                        owner_pid: child_pid,
+                        question_token: Some(token.into()),
+                    },
+                    Some(child_pid),
+                    false,
+                )
+                .unwrap();
+        }
+        let release_all = |owner_pid| PaneInputGuardReleaseParams {
+            pane_id: "p_1".into(),
+            question_id: None,
+            guard_id: Some("guard".into()),
+            owner_pid,
+            reconcile_stale: Some(true),
+            question_token: None,
+        };
+        let error = fixture
+            .hub
+            .release(release_all(child_pid), Some(child_pid))
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_request");
+        assert!(error
+            .message
+            .contains("only allowed when the recorded owner is dead"));
+        assert!(fixture.gate.is_closed());
+        assert_eq!(fixture.gate.snapshot().active_questions.len(), 2);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let pid = std::process::id();
+        let released = fixture.hub.release(release_all(pid), Some(pid)).unwrap();
+        assert_eq!(released.state, InputGuardState::Released);
+        assert!(!fixture.gate.is_closed());
+        let store = fixture.hub.lock_store();
+        assert!(store.panes["p_1"].tombstone("q1").is_some());
+        assert!(store.panes["p_1"].tombstone("q2").is_some());
     }
 
     #[test]
