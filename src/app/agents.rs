@@ -227,6 +227,12 @@ impl App {
             crate::pty::input_guard::InputOrigin::RecoveryControl,
         ) {
             terminal.clear_agent_name();
+            if matches!(
+                &err,
+                crate::pty::input_guard::InputEnqueueError::GuardRejectedBeforeEnqueue
+            ) {
+                return Err(AgentStartError::RecoveryBlocked(params.pane_id));
+            }
             return Err(AgentStartError::InputFailed(err.to_string()));
         }
         if let Some(session) = persisted_agent_session {
