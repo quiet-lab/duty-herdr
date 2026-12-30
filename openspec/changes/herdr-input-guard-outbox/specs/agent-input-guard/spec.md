@@ -252,13 +252,23 @@ Herdr SHALL помечать каждый путь записи в PTY явны�
 - **WHEN** читается поле `state`
 - **THEN** оно равно `active`, `suspended_dead_owner` или `released`, без промежуточных фаз
 
-### Requirement: AIG-4.1. Набор из пяти методов и wire-формат
-API `pane.input_guard.*` SHALL состоять ровно из пяти методов (`acquire`, `adopt`, `release`, `detach`, `status`). Запрос SHALL быть одной строкой JSON `{id, method, params}` с ответом `result` или `error` с тем же `id`, а старый сервер 0.9.5 SHALL отвечать на эти методы `invalid_request`.
+### Requirement: AIG-4.1. Набор из пяти агентских методов, операторский clear и wire-формат
+Агентский API `pane.input_guard.*` SHALL включать ровно 5 методов (`acquire`, `adopt`, `release`, `detach`, `status`). Отдельный операторский `pane.input_guard.clear` SHALL требовать непустой `audit_reason` и отклонять вызывающего из процесс-дерева целевой панели с `input_guard_forbidden`; снаружи дерева и при недоступном peer pid вызов SHALL разрешаться. Wire: JSON-строка `{id, method, params}` и ответ `result`/`error` с тем же `id`; сервер 0.9.5 SHALL отвечать `invalid_request`.
 
-#### Scenario: Белый список из пяти методов
+#### Scenario: Белый список из пяти агентских методов
 - **GIVEN** новый сервер Herdr
 - **WHEN** вызываются `pane.input_guard.acquire`, `adopt`, `release`, `detach` и `status`
-- **THEN** все пять методов обслуживаются, а любой другой метод `pane.input_guard.*` не существует
+- **THEN** все пять агентских методов обслуживаются, а операторский `pane.input_guard.clear` не входит в агентский белый список
+
+#### Scenario: Операторский clear из процесс-дерева панели запрещён
+- **GIVEN** активный guard и вызывающий, чей socket peer pid принадлежит процесс-дереву целевой панели
+- **WHEN** вызывающий выполняет `pane.input_guard.clear` с непустой `audit_reason`
+- **THEN** возвращается `error.code == "input_guard_forbidden"`, guard остаётся активным и гейт закрытым
+
+#### Scenario: Операторский clear снаружи панели или без peer pid разрешён
+- **GIVEN** активный guard и вызывающий вне процесс-дерева целевой панели либо платформа без peer pid
+- **WHEN** оператор выполняет `pane.input_guard.clear` с непустой `audit_reason`
+- **THEN** guard снимается с audit-записью, а при недоступном peer pid действует граница доверия «локальный сокет»
 
 #### Scenario: Старый сервер отвечает invalid_request
 - **GIVEN** сервер Herdr 0.9.5 без новых RPC
@@ -333,7 +343,7 @@ API `pane.input_guard.*` SHALL состоять ровно из пяти мет�
 - **THEN** токены сохраняются, ключи остаются подмножеством `active_questions`, а новый `question_id` получает свой токен
 
 ### Requirement: AIG-4.6. Параметры release и запрет force
-`release` SHALL принимать `{ pane_id, question_id?, guard_id?, owner_pid, reconcile_stale?, question_token? }`. Поле `force` в RPC-структуре SHALL отсутствовать, а структура MUST использовать `#[serde(deny_unknown_fields)]`, так что передача `force` отклоняется `invalid_request`. `question_id: null` SHALL допускаться только с `reconcile_stale: true`.
+`release` SHALL принимать `{ pane_id, question_id?, guard_id?, owner_pid, reconcile_stale?, question_token? }`. Поле `force` в RPC-структуре SHALL отсутствовать, а структура MUST использовать `#[serde(deny_unknown_fields)]`, так что передача `force` отклоняется `invalid_request`. `question_id: null` SHALL допускаться только с `reconcile_stale: true` и при мёртвом записанном владельце; при живом записанном владельце такой вызов SHALL отклоняться `invalid_request` даже при совпадающем `owner_pid`.
 
 #### Scenario: Передача force отклоняется invalid_request
 - **GIVEN** активный закрытый guard
@@ -345,10 +355,15 @@ API `pane.input_guard.*` SHALL состоять ровно из пяти мет�
 - **WHEN** вызывается `release` с `question_id: null` и без `reconcile_stale`
 - **THEN** возвращается `error.code == "invalid_request"` и guard не меняется
 
+#### Scenario: question_id null при живом владельце отклоняется
+- **GIVEN** активный guard живого владельца с двумя вопросами
+- **WHEN** тот же владелец вызывает `release { question_id: null, reconcile_stale: true }`
+- **THEN** возвращается `error.code == "invalid_request"`, оба вопроса остаются активными и гейт закрытым
+
 #### Scenario: Операторская очистка только из CLI с audit
-- **GIVEN** активный закрытый guard
+- **GIVEN** активный закрытый guard и оператор вне процесс-дерева целевой панели
 - **WHEN** оператор выполняет `herdr pane input-guard clear <pane>`
-- **THEN** внутренняя функция `server_force_clear` снимает guard, пишет audit-запись и открывает гейт по общим правилам
+- **THEN** операторский RPC `pane.input_guard.clear` проверяет вызывающего, снимает guard, пишет audit-запись и открывает гейт по общим правилам
 
 ### Requirement: AIG-4.7. Правила release
 Несовпадение переданного `guard_id` с записанным SHALL давать `input_guard_stale`. Release-intent при отсутствии `question_id` в `active_questions` SHALL создавать durable tombstone и открывать гейт только при пустом `active_questions`. `reconcile_stale` SHALL быть разрешён при мёртвом записанном владельце, а обычный `release` SHALL требовать `owner_pid == record.owner_pid` и совпадения `question_token`.
@@ -374,7 +389,12 @@ API `pane.input_guard.*` SHALL состоять ровно из пяти мет�
 - **THEN** возвращается `error.code == "input_guard_stale"` без изменения guard, tombstones и `closed`
 
 ### Requirement: AIG-4.8. adopt и detach
-`adopt` SHALL применять ветки implicit-adopt и совпадающего живого владельца и MUST NOT вытеснять живого чужого владельца. `detach` с `reason: "session_teardown"` SHALL только писать наблюдаемую метку, а `detach` с `reason: "process_exit"` при живом pid MUST NOT открывать закрытый гейт.
+`adopt` SHALL сначала проверять tombstone по `question_id` и при его наличии возвращать `already_released: true`, не меняя гейт и не удаляя tombstone. При отсутствии tombstone `adopt` SHALL применять ветки implicit-adopt и совпадающего живого владельца и MUST NOT вытеснять живого чужого владельца. `detach` с `reason: "session_teardown"` SHALL только писать наблюдаемую метку, а `detach` с `reason: "process_exit"` при живом pid MUST NOT открывать закрытый гейт.
+
+#### Scenario: Поздний adopt соблюдает tombstone-first
+- **GIVEN** панель с tombstone по `question_id` и открытым гейтом
+- **WHEN** приходит явный `adopt` этого `question_id`
+- **THEN** ответ содержит `already_released: true`, tombstone сохраняется, гейт остаётся открытым и `write_epoch` не меняется
 
 #### Scenario: adopt не вытесняет живого чужого владельца
 - **GIVEN** активная запись guard с живым владельцем и другой живой процесс панели
