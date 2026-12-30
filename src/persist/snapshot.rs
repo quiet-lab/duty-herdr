@@ -1217,11 +1217,14 @@ mod tests {
         .unwrap();
         let pid = runtime.child_pid().unwrap();
         runtime
-            .try_send_bytes(bytes::Bytes::from(format!(
-                "cd '{}'; printf '\\033]7;file://{}\\007'; exec sleep 30\n",
-                new.display(),
-                old.display()
-            )))
+            .try_send_bytes(
+                bytes::Bytes::from(format!(
+                    "cd '{}'; printf '\\033]7;file://{}\\007'; exec sleep 30\n",
+                    new.display(),
+                    old.display()
+                )),
+                crate::pty::input_guard::InputOrigin::ActorInternal,
+            )
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while (crate::platform::process_cwd(pid).as_ref() != Some(&new)

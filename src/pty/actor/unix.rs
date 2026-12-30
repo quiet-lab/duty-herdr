@@ -10,7 +10,13 @@ use bytes::Bytes;
 use tokio::sync::mpsc::{self, error::TryRecvError as DataTryRecvError};
 use tracing::{debug, warn};
 
-use crate::pty::fd;
+use crate::pty::{
+    fd,
+    input_guard::{
+        guard_cancelled_inflight_error, synthetic_blocked_now, GuardRejectedBeforeEnqueue,
+        InputEnqueueError, InputGuardBarrier, InputGuardBarriers, InputOrigin, SyntheticInputGate,
+    },
+};
 
 // Actor handle methods must call wake_actor() after queuing work. The idle
 // timeout is only a fallback for missed wakes; PTY and wake readiness drive
@@ -91,14 +97,20 @@ pub(crate) struct PtyIoActorConfig {
     pub on_reader_exit: Option<ReaderExitCallback>,
 }
 
-enum PtyIoDataCommand {
-    WriteUserInput(Bytes),
+pub(crate) enum PtyIoDataCommand {
+    WriteUserInput {
+        bytes: Bytes,
+        origin: InputOrigin,
+        gate_epoch: u64,
+    },
     SubmitUserInput {
         text: Bytes,
         enter: Bytes,
         delay: Duration,
         echo: Option<SubmissionEcho>,
         reply: std_mpsc::Sender<std::io::Result<()>>,
+        origin: InputOrigin,
+        gate_epoch: u64,
     },
 }
 
@@ -149,7 +161,8 @@ impl std::fmt::Display for SubmissionEchoMissing {
 
 impl std::error::Error for SubmissionEchoMissing {}
 
-enum PtyIoControlCommand {
+pub(crate) enum PtyIoControlCommand {
+    InputGuardBarrier(InputGuardBarrier),
     BeginHandoff(std_mpsc::Sender<std::io::Result<()>>),
     DuplicateForHandoff(std_mpsc::Sender<std::io::Result<RawFd>>),
     ForegroundProcessGroup(std_mpsc::Sender<Option<u32>>),
@@ -171,6 +184,7 @@ pub(crate) struct PtyIoActorHandle {
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
     input_guard: crate::platform::PtyInputGuard,
+    input_gate: Arc<SyntheticInputGate>,
 }
 
 #[derive(Debug)]
@@ -186,34 +200,45 @@ impl PtyIoActorHandle {
     pub(crate) fn try_write_user_input(
         &self,
         bytes: Bytes,
-    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        origin: InputOrigin,
+    ) -> Result<(), InputEnqueueError> {
+        crate::pty::input_guard::audit_forced_origin(&origin);
         let user_writes = self
             .user_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !user_writes.accepting {
-            return Err(mpsc::error::TrySendError::Closed(bytes));
+            return Err(InputEnqueueError::Closed(bytes));
         }
-        match self
-            .data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(bytes))
-        {
+        let inner = self
+            .input_gate
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
+            return Err(InputEnqueueError::GuardRejectedBeforeEnqueue);
+        }
+        let gate_epoch = inner.write_epoch;
+        match self.data_tx.try_send(PtyIoDataCommand::WriteUserInput {
+            bytes,
+            origin,
+            gate_epoch,
+        }) {
             Ok(()) => {
+                drop(inner);
+                drop(user_writes);
                 self.wake_actor();
                 Ok(())
             }
-            Err(mpsc::error::TrySendError::Full(command)) => {
-                let PtyIoDataCommand::WriteUserInput(bytes) = command else {
-                    unreachable!("queued write returned another command")
-                };
-                Err(mpsc::error::TrySendError::Full(bytes))
-            }
-            Err(mpsc::error::TrySendError::Closed(command)) => {
-                let PtyIoDataCommand::WriteUserInput(bytes) = command else {
-                    unreachable!("queued write returned another command")
-                };
-                Err(mpsc::error::TrySendError::Closed(bytes))
-            }
+            Err(mpsc::error::TrySendError::Full(PtyIoDataCommand::WriteUserInput {
+                bytes,
+                ..
+            })) => Err(InputEnqueueError::Full(bytes)),
+            Err(mpsc::error::TrySendError::Closed(PtyIoDataCommand::WriteUserInput {
+                bytes,
+                ..
+            })) => Err(InputEnqueueError::Closed(bytes)),
+            Err(_) => unreachable!("queued write returned another command"),
         }
     }
 
@@ -225,8 +250,9 @@ impl PtyIoActorHandle {
         text: Bytes,
         enter: Bytes,
         delay: Duration,
+        origin: InputOrigin,
     ) -> std::io::Result<std_mpsc::Receiver<std::io::Result<()>>> {
-        self.queue_submission(text, enter, delay, None)
+        self.queue_submission(text, enter, delay, None, origin)
     }
 
     /// Writes `text`, then writes `enter` as soon as `echo` confirms the text on screen.
@@ -235,8 +261,9 @@ impl PtyIoActorHandle {
         text: Bytes,
         enter: Bytes,
         echo: SubmissionEcho,
+        origin: InputOrigin,
     ) -> std::io::Result<std_mpsc::Receiver<std::io::Result<()>>> {
-        self.queue_submission(text, enter, Duration::ZERO, Some(echo))
+        self.queue_submission(text, enter, Duration::ZERO, Some(echo), origin)
     }
 
     fn queue_submission(
@@ -245,6 +272,7 @@ impl PtyIoActorHandle {
         enter: Bytes,
         delay: Duration,
         echo: Option<SubmissionEcho>,
+        origin: InputOrigin,
     ) -> std::io::Result<std_mpsc::Receiver<std::io::Result<()>>> {
         let user_writes = self
             .user_writes
@@ -256,6 +284,19 @@ impl PtyIoActorHandle {
                 "pty actor closed",
             ));
         }
+        crate::pty::input_guard::audit_forced_origin(&origin);
+        let inner = self
+            .input_gate
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                GuardRejectedBeforeEnqueue,
+            ));
+        }
+        let gate_epoch = inner.write_epoch;
         let (reply_tx, reply_rx) = std_mpsc::channel();
         self.data_tx
             .try_send(PtyIoDataCommand::SubmitUserInput {
@@ -264,6 +305,8 @@ impl PtyIoActorHandle {
                 delay,
                 echo,
                 reply: reply_tx,
+                origin,
+                gate_epoch,
             })
             .map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => {
@@ -273,8 +316,19 @@ impl PtyIoActorHandle {
                     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed")
                 }
             })?;
+        drop(inner);
+        drop(user_writes);
         self.wake_actor();
         Ok(reply_rx)
+    }
+
+    pub(crate) fn input_gate(&self) -> Arc<SyntheticInputGate> {
+        Arc::clone(&self.input_gate)
+    }
+
+    pub(crate) fn input_guard_barriers(&self) -> InputGuardBarriers {
+        let this = self.clone();
+        InputGuardBarriers::new(self.control_tx.clone(), move || this.wake_actor())
     }
 
     pub(crate) fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
@@ -510,6 +564,7 @@ impl PtyIoActor {
         }));
         let controls = Arc::new(Mutex::new(SharedPtyControls::default()));
         let response_order = Arc::new(Mutex::new(()));
+        let input_gate = SyntheticInputGate::new(config.pane_id);
         let file = Arc::new(std::fs::File::from(config.master_fd));
         let handle = PtyIoActorHandle {
             data_tx,
@@ -519,6 +574,7 @@ impl PtyIoActor {
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
             input_guard: crate::platform::PtyInputGuard::new(&file),
+            input_gate: Arc::clone(&input_gate),
         };
 
         let mut runner = PtyIoActorRunner {
@@ -535,10 +591,12 @@ impl PtyIoActor {
             current_write_offset: 0,
             active_submission: None,
             deferred_data_command: None,
+            replayed_data_commands: VecDeque::new(),
             pending_handoff: None,
             wake_read_fd: wake_pipe.read_fd,
             controls,
             response_order,
+            input_gate,
             on_read: config.on_read,
             on_reader_exit: config.on_reader_exit,
             poll_observer,
@@ -572,10 +630,12 @@ struct PtyIoActorRunner {
     /// A data command taken off the queue while a submission was active that has to wait
     /// for it; it runs before anything still queued.
     deferred_data_command: Option<PtyIoDataCommand>,
+    replayed_data_commands: VecDeque<PtyIoDataCommand>,
     pending_handoff: Option<std_mpsc::Sender<std::io::Result<()>>>,
     wake_read_fd: OwnedFd,
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
+    input_gate: Arc<SyntheticInputGate>,
     on_read: ReadCallback,
     on_reader_exit: Option<ReaderExitCallback>,
     poll_observer: Option<std_mpsc::Sender<()>>,
@@ -589,12 +649,16 @@ struct ActiveSubmission {
     attempts: u8,
     phase: SubmissionPhase,
     reply: std_mpsc::Sender<std::io::Result<()>>,
+    origin: InputOrigin,
+    gate_epoch: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct PendingWrite {
     bytes: Bytes,
     boundary: Option<SubmissionBoundary>,
+    origin: InputOrigin,
+    gate_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,20 +676,30 @@ enum SubmissionPhase {
 }
 
 impl PtyIoActorRunner {
-    fn enqueue_write(&mut self, bytes: Bytes) {
+    fn enqueue_write(&mut self, bytes: Bytes, origin: InputOrigin, gate_epoch: u64) {
         if !bytes.is_empty() {
             self.pending_writes.push_back(PendingWrite {
                 bytes,
                 boundary: None,
+                origin,
+                gate_epoch,
             });
         }
     }
 
-    fn enqueue_submission_write(&mut self, bytes: Bytes, boundary: SubmissionBoundary) {
+    fn enqueue_submission_write(
+        &mut self,
+        bytes: Bytes,
+        boundary: SubmissionBoundary,
+        origin: InputOrigin,
+        gate_epoch: u64,
+    ) {
         if !bytes.is_empty() {
             self.pending_writes.push_back(PendingWrite {
                 bytes,
                 boundary: Some(boundary),
+                origin,
+                gate_epoch,
             });
         }
     }
@@ -757,7 +831,71 @@ impl PtyIoActorRunner {
     fn try_next_data_command(&mut self) -> Result<PtyIoDataCommand, DataTryRecvError> {
         match self.deferred_data_command.take() {
             Some(command) => Ok(command),
-            None => self.data_rx.try_recv(),
+            None => match self.replayed_data_commands.pop_front() {
+                Some(command) => Ok(command),
+                None => self.data_rx.try_recv(),
+            },
+        }
+    }
+
+    fn command_origin(command: &PtyIoDataCommand) -> (&InputOrigin, u64) {
+        match command {
+            PtyIoDataCommand::WriteUserInput {
+                origin, gate_epoch, ..
+            }
+            | PtyIoDataCommand::SubmitUserInput {
+                origin, gate_epoch, ..
+            } => (origin, *gate_epoch),
+        }
+    }
+
+    fn command_blocked(&self, command: &PtyIoDataCommand) -> bool {
+        let (origin, gate_epoch) = Self::command_origin(command);
+        let inner = self
+            .input_gate
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        synthetic_blocked_now(origin, gate_epoch, &inner)
+    }
+
+    fn reject_command_in_flight(command: PtyIoDataCommand) {
+        if let PtyIoDataCommand::SubmitUserInput { reply, .. } = command {
+            let _ = reply.send(Err(guard_cancelled_inflight_error()));
+        }
+    }
+
+    fn active_submission_blocked(&self) -> bool {
+        let Some(submission) = &self.active_submission else {
+            return false;
+        };
+        let inner = self
+            .input_gate
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        synthetic_blocked_now(&submission.origin, submission.gate_epoch, &inner)
+    }
+
+    fn cancel_active_submission_by_guard(&mut self) -> bool {
+        if !self.active_submission_blocked() {
+            return false;
+        }
+        self.cancel_active_submission_now();
+        true
+    }
+
+    fn cancel_active_submission_now(&mut self) {
+        let removes_current_write = self
+            .pending_writes
+            .front()
+            .is_some_and(|write| write.boundary.is_some());
+        self.pending_writes.retain(|write| write.boundary.is_none());
+        if removes_current_write {
+            self.current_write_offset = 0;
+        }
+        if let Some(submission) = self.active_submission.take() {
+            let _ = submission.reply.send(Err(guard_cancelled_inflight_error()));
         }
     }
 
@@ -773,10 +911,23 @@ impl PtyIoActorRunner {
     /// for the regular drain after the submission completes.
     fn drain_user_input_during_submission(&mut self) {
         loop {
-            match self.data_rx.try_recv() {
-                Ok(PtyIoDataCommand::WriteUserInput(bytes)) => {
+            let next = match self.replayed_data_commands.pop_front() {
+                Some(command) => Ok(command),
+                None => self.data_rx.try_recv(),
+            };
+            match next {
+                Ok(command) if self.command_blocked(&command) => {
+                    Self::reject_command_in_flight(command);
+                    self.cancel_active_submission_by_guard();
+                    break;
+                }
+                Ok(PtyIoDataCommand::WriteUserInput {
+                    bytes,
+                    origin,
+                    gate_epoch,
+                }) => {
                     if self.state == ActorState::Running {
-                        self.enqueue_write(bytes);
+                        self.enqueue_write(bytes, origin, gate_epoch);
                     }
                 }
                 Ok(command) => {
@@ -812,10 +963,25 @@ impl PtyIoActorRunner {
     }
 
     fn handle_data_command(&mut self, command: PtyIoDataCommand) -> bool {
+        self.cancel_active_submission_by_guard();
+        if self.command_blocked(&command) {
+            Self::reject_command_in_flight(command);
+            return false;
+        }
         match command {
-            PtyIoDataCommand::WriteUserInput(bytes) => {
+            PtyIoDataCommand::WriteUserInput {
+                bytes,
+                origin,
+                gate_epoch,
+            } => {
+                if let InputOrigin::SyntheticForce { audit_id } = &origin {
+                    warn!(
+                        pane = self.pane_id,
+                        audit_id, "forced synthetic PTY input command"
+                    );
+                }
                 if self.state == ActorState::Running {
-                    self.enqueue_write(bytes);
+                    self.enqueue_write(bytes, origin, gate_epoch);
                 }
             }
             PtyIoDataCommand::SubmitUserInput {
@@ -824,12 +990,25 @@ impl PtyIoActorRunner {
                 delay,
                 echo,
                 reply,
+                origin,
+                gate_epoch,
             } => {
+                if let InputOrigin::SyntheticForce { audit_id } = &origin {
+                    warn!(
+                        pane = self.pane_id,
+                        audit_id, "forced synthetic PTY submission command"
+                    );
+                }
                 if self.state == ActorState::Running {
                     let phase = if text.is_empty() {
                         SubmissionPhase::WaitingUntil(Instant::now() + delay)
                     } else {
-                        self.enqueue_submission_write(text.clone(), SubmissionBoundary::Text);
+                        self.enqueue_submission_write(
+                            text.clone(),
+                            SubmissionBoundary::Text,
+                            origin.clone(),
+                            gate_epoch,
+                        );
                         SubmissionPhase::WritingText
                     };
                     // Empty text has nothing to confirm on screen.
@@ -842,6 +1021,8 @@ impl PtyIoActorRunner {
                         attempts: 1,
                         phase,
                         reply,
+                        origin,
+                        gate_epoch,
                     });
                 } else {
                     let _ = reply.send(Err(std::io::Error::new(
@@ -856,6 +1037,9 @@ impl PtyIoActorRunner {
 
     fn handle_control_command(&mut self, command: PtyIoControlCommand) -> bool {
         match command {
+            PtyIoControlCommand::InputGuardBarrier(barrier) => {
+                self.handle_input_guard_barrier(barrier);
+            }
             PtyIoControlCommand::BeginHandoff(reply) => {
                 self.defer_or_begin_handoff(reply);
             }
@@ -905,6 +1089,92 @@ impl PtyIoActorRunner {
             PtyIoControlCommand::Shutdown => return true,
         }
         false
+    }
+
+    fn handle_input_guard_barrier(&mut self, barrier: InputGuardBarrier) {
+        let (activate, guard_id, epoch, reply, writer_reply) = match barrier {
+            InputGuardBarrier::Activate {
+                guard_id,
+                epoch,
+                reply,
+                writer_reply,
+            } => (true, guard_id, epoch, reply, writer_reply),
+            InputGuardBarrier::Deactivate {
+                guard_id,
+                epoch,
+                reply,
+                writer_reply,
+            } => (false, guard_id, epoch, reply, writer_reply),
+        };
+        let snapshot = self.input_gate.snapshot();
+        let cancel_active = self.active_submission.as_ref().is_some_and(|submission| {
+            matches!(submission.origin, InputOrigin::Synthetic)
+                && (activate || submission.gate_epoch != snapshot.write_epoch)
+                || synthetic_blocked_now(&submission.origin, submission.gate_epoch, &snapshot)
+        });
+        if cancel_active {
+            self.cancel_active_submission_now();
+        }
+        let removes_current_write = self.pending_writes.front().is_some_and(|write| {
+            if matches!(write.origin, InputOrigin::Synthetic) && !activate {
+                write.gate_epoch != snapshot.write_epoch
+            } else {
+                synthetic_blocked_now(&write.origin, write.gate_epoch, &snapshot)
+            }
+        });
+        self.pending_writes.retain(|write| {
+            let blocked = if matches!(write.origin, InputOrigin::Synthetic) && !activate {
+                write.gate_epoch != snapshot.write_epoch
+            } else {
+                synthetic_blocked_now(&write.origin, write.gate_epoch, &snapshot)
+            };
+            if blocked {
+                debug!(pane = self.pane_id, "discarded gated pending PTY write");
+            }
+            !blocked
+        });
+        if removes_current_write {
+            self.current_write_offset = 0;
+        }
+
+        let mut replay = Vec::new();
+        if let Some(command) = self.deferred_data_command.take() {
+            replay.push(command);
+        }
+        while let Ok(command) = self.data_rx.try_recv() {
+            replay.push(command);
+        }
+        let mut retained = VecDeque::with_capacity(replay.len());
+        for command in replay {
+            let (origin, gate_epoch) = Self::command_origin(&command);
+            let blocked = if matches!(origin, InputOrigin::Synthetic) && !activate {
+                gate_epoch != snapshot.write_epoch
+            } else {
+                synthetic_blocked_now(origin, gate_epoch, &snapshot)
+            };
+            if blocked {
+                debug!(pane = self.pane_id, "discarded gated queued PTY command");
+                Self::reject_command_in_flight(command);
+            } else {
+                retained.push_back(command);
+            }
+        }
+        self.replayed_data_commands = retained;
+        while self.active_submission.is_none() {
+            let Some(command) = self.replayed_data_commands.pop_front() else {
+                break;
+            };
+            self.handle_data_command(command);
+        }
+        if self.active_submission.is_some() {
+            self.drain_user_input_during_submission();
+        }
+        let _ = reply.send(Ok(()));
+        let _ = writer_reply.send(());
+        debug!(
+            pane = self.pane_id,
+            guard_id, epoch, activate, "processed PTY input guard barrier"
+        );
     }
 
     fn defer_or_begin_handoff(&mut self, reply: std_mpsc::Sender<std::io::Result<()>>) {
@@ -1050,7 +1320,7 @@ impl PtyIoActorRunner {
             return;
         }
         for bytes in terminal_responses {
-            self.enqueue_write(bytes);
+            self.enqueue_write(bytes, InputOrigin::ActorInternal, 0);
         }
     }
 
@@ -1120,6 +1390,10 @@ impl PtyIoActorRunner {
     }
 
     fn start_submission_enter(&mut self) {
+        if self.active_submission_blocked() {
+            self.cancel_active_submission_now();
+            return;
+        }
         let Some(submission) = self.active_submission.as_mut() else {
             return;
         };
@@ -1129,8 +1403,10 @@ impl PtyIoActorRunner {
             }
         } else {
             let enter = submission.enter.clone();
+            let origin = submission.origin.clone();
+            let gate_epoch = submission.gate_epoch;
             submission.phase = SubmissionPhase::WritingEnter;
-            self.enqueue_submission_write(enter, SubmissionBoundary::Enter);
+            self.enqueue_submission_write(enter, SubmissionBoundary::Enter, origin, gate_epoch);
         }
     }
 
@@ -1140,6 +1416,15 @@ impl PtyIoActorRunner {
     /// cannot be told apart from the copy's echo: it confirms the submission and the program
     /// still receives the text twice ahead of Enter.
     fn expire_submission_echo(&mut self) {
+        if self.active_submission_blocked() {
+            self.cancel_active_submission_now();
+            return;
+        }
+        let (origin, gate_epoch) = self
+            .active_submission
+            .as_ref()
+            .map(|submission| (submission.origin.clone(), submission.gate_epoch))
+            .expect("active submission checked above");
         let Some(submission) = self.active_submission.as_mut() else {
             return;
         };
@@ -1153,7 +1438,7 @@ impl PtyIoActorRunner {
                 attempt = submission.attempts,
                 "submitted text not echoed; writing it again"
             );
-            self.enqueue_submission_write(text, SubmissionBoundary::Text);
+            self.enqueue_submission_write(text, SubmissionBoundary::Text, origin, gate_epoch);
         } else if let Some(submission) = self.active_submission.take() {
             warn!(
                 pane = self.pane_id,
@@ -1227,19 +1512,52 @@ impl PtyIoActorRunner {
         }
     }
 
+    fn write_gated_locked(
+        &self,
+        chunk: &[u8],
+        origin: &InputOrigin,
+        gate_epoch: u64,
+    ) -> Result<std::io::Result<usize>, ()> {
+        let inner = self
+            .input_gate
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if synthetic_blocked_now(origin, gate_epoch, &inner) {
+            drop(inner);
+            return Err(());
+        }
+        let result = self.file.as_ref().write(chunk);
+        drop(inner);
+        Ok(result)
+    }
+
     fn flush_pending_writes_once(&mut self) -> std::io::Result<Option<SubmissionBoundary>> {
         while let Some(write) = self.pending_writes.front() {
-            let chunk = &write.bytes[self.current_write_offset..];
-            match self.file.as_ref().write(chunk) {
-                Ok(0) => {
+            let bytes = write.bytes.clone();
+            let chunk = &bytes[self.current_write_offset..];
+            let origin = write.origin.clone();
+            let gate_epoch = write.gate_epoch;
+            let write_len = write.bytes.len();
+            match self.write_gated_locked(chunk, &origin, gate_epoch) {
+                Err(()) => {
+                    let blocked = self.pending_writes.pop_front();
+                    self.current_write_offset = 0;
+                    if blocked.is_some_and(|write| write.boundary.is_some()) {
+                        self.cancel_active_submission_now();
+                    } else {
+                        self.cancel_active_submission_by_guard();
+                    }
+                }
+                Ok(Ok(0)) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,
                         "PTY actor write returned zero bytes",
                     ));
                 }
-                Ok(written) => {
+                Ok(Ok(written)) => {
                     self.current_write_offset += written;
-                    if self.current_write_offset >= write.bytes.len() {
+                    if self.current_write_offset >= write_len {
                         let completed = self.pending_writes.pop_front().unwrap();
                         self.current_write_offset = 0;
                         if let Some(boundary) = completed.boundary {
@@ -1248,9 +1566,9 @@ impl PtyIoActorRunner {
                         }
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
-                Err(err) => {
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
+                Ok(Err(err)) => {
                     warn!(pane = self.pane_id, err = %err, "PTY actor write failed");
                     self.pending_writes.clear();
                     self.current_write_offset = 0;
@@ -1311,7 +1629,7 @@ impl PtyIoActorRunner {
         ));
         if request.in_band_size_reports {
             if let Some(report) = in_band_size_report(nudge.0, nudge.1, nudge.2, nudge.3) {
-                self.enqueue_write(report);
+                self.enqueue_write(report, InputOrigin::ActorInternal, 0);
             }
         }
         // FIXME: fixed pause between the two SIGWINCH sizes (upstream code);
@@ -1331,7 +1649,7 @@ impl PtyIoActorRunner {
                 resize.cell_width_px,
                 resize.cell_height_px,
             ) {
-                self.enqueue_write(report);
+                self.enqueue_write(report, InputOrigin::ActorInternal, 0);
             }
         }
     }
@@ -1423,10 +1741,12 @@ mod tests {
             current_write_offset: 0,
             active_submission: None,
             deferred_data_command: None,
+            replayed_data_commands: VecDeque::new(),
             pending_handoff: None,
             wake_read_fd: wake_pipe.read_fd,
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
+            input_gate: SyntheticInputGate::new(1),
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
             poll_observer: None,
@@ -1498,7 +1818,13 @@ mod tests {
     fn actor_ignores_empty_user_input_write() {
         let (mut runner, _peer) = actor_runner_for_unit_test();
 
-        assert!(!runner.handle_data_command(PtyIoDataCommand::WriteUserInput(Bytes::new())));
+        assert!(
+            !runner.handle_data_command(PtyIoDataCommand::WriteUserInput {
+                bytes: Bytes::new(),
+                origin: InputOrigin::UserAttach,
+                gate_epoch: 0
+            })
+        );
 
         assert!(runner.pending_writes.is_empty());
     }
@@ -1506,8 +1832,17 @@ mod tests {
     #[test]
     fn submission_boundary_does_not_wait_for_following_protocol_write() {
         let (mut runner, _peer) = actor_runner_for_unit_test();
-        runner.enqueue_submission_write(Bytes::from_static(b"prompt"), SubmissionBoundary::Text);
-        runner.enqueue_write(Bytes::from_static(b"response"));
+        runner.enqueue_submission_write(
+            Bytes::from_static(b"prompt"),
+            SubmissionBoundary::Text,
+            InputOrigin::UserAttach,
+            0,
+        );
+        runner.enqueue_write(
+            Bytes::from_static(b"response"),
+            InputOrigin::ActorInternal,
+            0,
+        );
 
         assert_eq!(
             runner.flush_pending_writes_once().unwrap(),
@@ -1524,7 +1859,7 @@ mod tests {
         let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
 
         handle
-            .try_write_user_input(Bytes::from_static(b"hello"))
+            .try_write_user_input(Bytes::from_static(b"hello"), InputOrigin::UserAttach)
             .expect("write command accepted");
 
         let mut buf = [0u8; 5];
@@ -1555,10 +1890,15 @@ mod tests {
         });
 
         let completion = handle
-            .queue_user_input_submission(text, Bytes::from_static(b"\r"), delay)
+            .queue_user_input_submission(
+                text,
+                Bytes::from_static(b"\r"),
+                delay,
+                InputOrigin::UserAttach,
+            )
             .expect("submission queues");
         handle
-            .try_write_user_input(Bytes::from_static(b"user"))
+            .try_write_user_input(Bytes::from_static(b"user"), InputOrigin::UserAttach)
             .expect("ordinary input queues behind submission");
         completion
             .recv()
@@ -1574,6 +1914,7 @@ mod tests {
             Bytes::from_static(b"prompt"),
             Bytes::from_static(b"\r"),
             Duration::ZERO,
+            InputOrigin::UserAttach,
         ) {
             Ok(completion) => completion
                 .recv()
@@ -1627,6 +1968,7 @@ mod tests {
                     timeout: ECHO_HANG_GUARD,
                     retries: 1,
                 },
+                InputOrigin::UserAttach,
             )
             .expect("submission queues");
         let mut prompt = [0; 6];
@@ -1636,7 +1978,7 @@ mod tests {
         // Ctrl-C reaches the program while Enter still waits for the echo; the peer read
         // timeout (1 s) is far below the echo deadline.
         handle
-            .try_write_user_input(Bytes::from_static(b"\x03"))
+            .try_write_user_input(Bytes::from_static(b"\x03"), InputOrigin::UserAttach)
             .expect("user input queues");
         let mut interrupt = [0; 1];
         peer.read_exact(&mut interrupt)
@@ -1650,10 +1992,11 @@ mod tests {
                 Bytes::from_static(b"second"),
                 Bytes::new(),
                 Duration::ZERO,
+                InputOrigin::UserAttach,
             )
             .expect("second submission queues");
         handle
-            .try_write_user_input(Bytes::from_static(b"x"))
+            .try_write_user_input(Bytes::from_static(b"x"), InputOrigin::UserAttach)
             .expect("user input queues");
         peer.write_all(b"> prompt").expect("peer echoes prompt");
         let mut rest = [0; 8];
@@ -1682,6 +2025,7 @@ mod tests {
                     timeout: ECHO_HANG_GUARD,
                     retries: 1,
                 },
+                InputOrigin::UserAttach,
             )
             .expect("submission queues");
         let mut prompt = [0; 6];
@@ -1726,6 +2070,7 @@ mod tests {
                     timeout: Duration::from_secs(5),
                     retries: 1,
                 },
+                InputOrigin::UserAttach,
             )
             .expect("submission queues");
         let mut prompt = [0; 6];
@@ -1754,6 +2099,7 @@ mod tests {
                     timeout: Duration::from_millis(100),
                     retries: 1,
                 },
+                InputOrigin::UserAttach,
             )
             .expect("submission queues");
         let mut prompts = [0; 12];
@@ -1789,7 +2135,12 @@ mod tests {
             .expect("peer timeout");
 
         let completion = handle
-            .queue_user_input_submission(Bytes::new(), Bytes::from_static(b"\r"), Duration::ZERO)
+            .queue_user_input_submission(
+                Bytes::new(),
+                Bytes::from_static(b"\r"),
+                Duration::ZERO,
+                InputOrigin::UserAttach,
+            )
             .expect("empty prompt submission queues");
         let mut enter = [0; 1];
         peer.read_exact(&mut enter)
@@ -1805,6 +2156,7 @@ mod tests {
                 Bytes::from_static(b"prompt"),
                 Bytes::new(),
                 Duration::from_millis(40),
+                InputOrigin::UserAttach,
             )
             .expect("empty enter submission queues");
         let handoff_handle = handle.clone();
@@ -1833,6 +2185,7 @@ mod tests {
                 Bytes::from_static(b"prompt"),
                 Bytes::from_static(b"\r"),
                 Duration::from_secs(1),
+                InputOrigin::UserAttach,
             )
             .expect("submission queues");
         let mut prompt = [0; 6];
@@ -1854,6 +2207,7 @@ mod tests {
                 Bytes::from_static(b"first"),
                 Bytes::from_static(b"\r"),
                 Duration::from_secs(1),
+                InputOrigin::UserAttach,
             )
             .expect("first submission queues");
         let mut prompt = [0; 5];
@@ -1863,6 +2217,7 @@ mod tests {
                 Bytes::from_static(b"second"),
                 Bytes::from_static(b"\r"),
                 Duration::ZERO,
+                InputOrigin::UserAttach,
             )
             .expect("second submission queues");
 
@@ -1907,6 +2262,7 @@ mod tests {
                         Bytes::from_static(b"prompt"),
                         Bytes::from_static(b"\r"),
                         Duration::ZERO,
+                        InputOrigin::UserAttach,
                     );
                     attempt_tx.send(attempt).expect("attempt receiver alive");
                 }
@@ -1945,7 +2301,7 @@ mod tests {
 
         let start = Instant::now();
         handle
-            .try_write_user_input(Bytes::from_static(b"x"))
+            .try_write_user_input(Bytes::from_static(b"x"), InputOrigin::UserAttach)
             .expect("write command accepted");
 
         let mut buf = [0u8; 1];
@@ -1997,7 +2353,12 @@ mod tests {
 
         let marker = Bytes::from_static(b"queued-input");
         let completion = handle
-            .queue_user_input_submission(marker.clone(), Bytes::from_static(b"\r"), Duration::ZERO)
+            .queue_user_input_submission(
+                marker.clone(),
+                Bytes::from_static(b"\r"),
+                Duration::ZERO,
+                InputOrigin::UserAttach,
+            )
             .expect("submission accepted");
 
         const OUTPUT_LEN: usize = 128 * 1024;
@@ -2121,7 +2482,7 @@ mod tests {
             .expect_err("concurrent handoff rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
         assert!(handle
-            .try_write_user_input(Bytes::from_static(b"blocked"))
+            .try_write_user_input(Bytes::from_static(b"blocked"), InputOrigin::UserAttach)
             .is_err());
 
         peer.write_all(b"held").expect("peer write during quiesce");
@@ -2137,7 +2498,7 @@ mod tests {
         assert_eq!(read, Bytes::from_static(b"held"));
 
         handle
-            .try_write_user_input(Bytes::from_static(b"after"))
+            .try_write_user_input(Bytes::from_static(b"after"), InputOrigin::UserAttach)
             .expect("write accepted after rollback");
         let mut buf = [0u8; 5];
         peer.read_exact(&mut buf).expect("peer receives after");
@@ -2178,19 +2539,19 @@ mod tests {
         // A successful preflight is not permission to bypass the existing gate.
         runtime.validate_input_submission(b"blocked").unwrap();
         assert!(runtime
-            .try_send_bytes(Bytes::from_static(b"blocked"))
+            .try_send_bytes(Bytes::from_static(b"blocked"), InputOrigin::UserAttach)
             .is_err());
         handle.rollback_handoff().unwrap();
         runtime.validate_input_submission(b"after").unwrap();
         runtime
-            .try_send_bytes(Bytes::from_static(b"after"))
+            .try_send_bytes(Bytes::from_static(b"after"), InputOrigin::UserAttach)
             .unwrap();
         let mut bytes = [0; 5];
         peer.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"after");
         handle.shutdown();
         assert!(runtime
-            .try_send_bytes(Bytes::from_static(b"closed"))
+            .try_send_bytes(Bytes::from_static(b"closed"), InputOrigin::UserAttach)
             .is_err());
     }
 
@@ -2199,9 +2560,11 @@ mod tests {
         let (data_tx, _data_rx) = mpsc::channel(1);
         let (control_tx, _control_rx) = std_mpsc::channel();
         data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                b"fill",
-            )))
+            .try_send(PtyIoDataCommand::WriteUserInput {
+                bytes: Bytes::from_static(b"fill"),
+                origin: InputOrigin::UserAttach,
+                gate_epoch: 0,
+            })
             .expect("fill command queue");
         let controls = Arc::new(Mutex::new(SharedPtyControls::default()));
         let (wake, _wake_read_fd) = test_wake_pair();
@@ -2213,6 +2576,7 @@ mod tests {
             controls: Arc::clone(&controls),
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
+            input_gate: SyntheticInputGate::new(1),
         };
 
         handle.resize(20, 80, 8, 16, vec![Bytes::from_static(b"old")]);
@@ -2275,10 +2639,12 @@ mod tests {
             current_write_offset: 0,
             active_submission: None,
             deferred_data_command: None,
+            replayed_data_commands: VecDeque::new(),
             pending_handoff: None,
             wake_read_fd: wake_pipe.read_fd,
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
+            input_gate: SyntheticInputGate::new(1),
             on_read: Box::new(move |_| PtyReadResult {
                 terminal_responses: vec![if query_light.load(Ordering::Acquire) {
                     Bytes::from_static(b"query-light")
@@ -2297,6 +2663,7 @@ mod tests {
             controls,
             response_order,
             input_guard: crate::platform::PtyInputGuard::new(&runner.file),
+            input_gate: SyntheticInputGate::new(1),
         };
         let (changed_tx, changed_rx) = std_mpsc::channel();
         let (continue_tx, continue_rx) = std_mpsc::channel();
@@ -2326,10 +2693,14 @@ mod tests {
                 PendingWrite {
                     bytes: Bytes::from_static(b"live-light"),
                     boundary: None,
+                    origin: InputOrigin::ActorInternal,
+                    gate_epoch: 0,
                 },
                 PendingWrite {
                     bytes: Bytes::from_static(b"query-light"),
                     boundary: None,
+                    origin: InputOrigin::ActorInternal,
+                    gate_epoch: 0,
                 },
             ])
         );
@@ -2354,9 +2725,11 @@ mod tests {
         let (data_tx, _data_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = std_mpsc::channel();
         data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                b"fill",
-            )))
+            .try_send(PtyIoDataCommand::WriteUserInput {
+                bytes: Bytes::from_static(b"fill"),
+                origin: InputOrigin::UserAttach,
+                gate_epoch: 0,
+            })
             .expect("fill data queue");
         let (wake, _wake_read_fd) = test_wake_pair();
         let handle = PtyIoActorHandle {
@@ -2367,6 +2740,7 @@ mod tests {
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
+            input_gate: SyntheticInputGate::new(1),
         };
 
         let handoff = std::thread::spawn(move || handle.begin_handoff(Duration::from_secs(1)));
@@ -2397,9 +2771,11 @@ mod tests {
         let (data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
         let (_control_tx, control_rx) = std_mpsc::channel();
         data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                b"queued-before-ack",
-            )))
+            .try_send(PtyIoDataCommand::WriteUserInput {
+                bytes: Bytes::from_static(b"queued-before-ack"),
+                origin: InputOrigin::UserAttach,
+                gate_epoch: 0,
+            })
             .expect("queued write");
         let mut runner = PtyIoActorRunner {
             pane_id: 1,
@@ -2413,10 +2789,12 @@ mod tests {
             current_write_offset: 0,
             active_submission: None,
             deferred_data_command: None,
+            replayed_data_commands: VecDeque::new(),
             pending_handoff: None,
             wake_read_fd: fd::create_wake_pipe().expect("wake pipe").read_fd,
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
+            input_gate: SyntheticInputGate::new(1),
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
             poll_observer: None,
@@ -2437,10 +2815,245 @@ mod tests {
 
         handle.release_after_commit().expect("actor released");
         assert!(handle
-            .try_write_user_input(Bytes::from_static(b"blocked"))
+            .try_write_user_input(Bytes::from_static(b"blocked"), InputOrigin::UserAttach)
             .is_err());
 
         let _ = peer.write_all(b"ignored");
         assert!(read_rx.recv_timeout(Duration::from_millis(150)).is_err());
+    }
+
+    #[test]
+    fn guard_barriers_stress_control_and_writer_channels() {
+        let (handle, _peer, _read_rx) = actor_with_socket_pair(false);
+        let barriers = handle.input_guard_barriers();
+        for epoch in 0..10_000 {
+            let started = Instant::now();
+            let completion = barriers.activate("stress", epoch);
+            completion
+                .recv_timeout(Duration::from_millis(200))
+                .expect("control barrier completes")
+                .unwrap();
+            assert!(barriers.writer_barrier_confirmed(Duration::from_millis(200)));
+            assert!(started.elapsed() < Duration::from_millis(200));
+        }
+    }
+
+    #[test]
+    fn enqueue_guard_and_full_queue_are_distinct_and_nonblocking() {
+        let (data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
+        let (control_tx, _control_rx) = std_mpsc::channel();
+        let (wake, _wake_read_fd) = test_wake_pair();
+        let handle = PtyIoActorHandle {
+            data_tx,
+            control_tx,
+            wake,
+            user_writes: Arc::new(Mutex::new(UserWriteGate { accepting: true })),
+            controls: Arc::new(Mutex::new(SharedPtyControls::default())),
+            response_order: Arc::new(Mutex::new(())),
+            input_guard: Default::default(),
+            input_gate: SyntheticInputGate::new(1),
+        };
+        for _ in 0..ACTOR_COMMAND_BUFFER {
+            handle
+                .try_write_user_input(Bytes::from_static(b"x"), InputOrigin::UserAttach)
+                .unwrap();
+        }
+        let started = Instant::now();
+        assert!(matches!(
+            handle.try_write_user_input(Bytes::from_static(b"s"), InputOrigin::Synthetic),
+            Err(InputEnqueueError::Full(_))
+        ));
+        assert!(started.elapsed() < Duration::from_millis(200));
+        handle.input_gate.update(|inner| inner.closed = true);
+        assert!(matches!(
+            handle.try_write_user_input(Bytes::from_static(b"s"), InputOrigin::Synthetic),
+            Err(InputEnqueueError::GuardRejectedBeforeEnqueue)
+        ));
+        drop(data_rx);
+        assert!(matches!(
+            handle.try_write_user_input(Bytes::from_static(b"u"), InputOrigin::UserAttach),
+            Err(InputEnqueueError::Closed(_))
+        ));
+    }
+
+    #[test]
+    fn stale_synthetic_tail_never_reopens_with_a_later_epoch() {
+        let (mut runner, mut peer) = actor_runner_for_unit_test();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        runner.enqueue_write(Bytes::from_static(b"old"), InputOrigin::Synthetic, 0);
+        runner.input_gate.update(|inner| inner.closed = true);
+        runner.input_gate.update(|inner| inner.closed = false);
+        assert_eq!(runner.input_gate.snapshot().write_epoch, 2);
+        runner.enqueue_write(Bytes::from_static(b"user"), InputOrigin::UserAttach, 0);
+        runner.enqueue_write(Bytes::from_static(b"new"), InputOrigin::Synthetic, 2);
+
+        runner.flush_pending_writes_once().unwrap();
+        let mut bytes = [0; 7];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"usernew");
+        assert!(runner.pending_writes.is_empty());
+    }
+
+    #[test]
+    fn activate_cancels_awaiting_echo_without_enter() {
+        let (mut runner, _peer) = actor_runner_for_unit_test();
+        let (reply, completion) = std_mpsc::channel();
+        runner.active_submission = Some(ActiveSubmission {
+            text: Bytes::from_static(b"prompt"),
+            enter: Bytes::from_static(b"\r"),
+            delay: Duration::ZERO,
+            echo: None,
+            attempts: 1,
+            phase: SubmissionPhase::AwaitingEcho(Instant::now() + Duration::from_secs(30)),
+            reply,
+            origin: InputOrigin::Synthetic,
+            gate_epoch: 0,
+        });
+        runner.input_gate.update(|inner| inner.closed = true);
+        let (barrier_reply, barrier_completion) = std_mpsc::sync_channel(1);
+        runner.handle_input_guard_barrier(InputGuardBarrier::Activate {
+            guard_id: "g".into(),
+            epoch: 1,
+            reply: barrier_reply,
+            writer_reply: std_mpsc::sync_channel(1).0,
+        });
+        barrier_completion.recv().unwrap().unwrap();
+        let err = completion.recv().unwrap().unwrap_err();
+        assert!(crate::pty::input_guard::is_guard_cancelled_in_flight(&err));
+        assert!(runner.active_submission.is_none());
+        assert!(runner.pending_writes.is_empty());
+        assert!(runner.deferred_data_command.is_none());
+        let error = crate::api::schema::ErrorBody {
+            code: "input_guard_cancelled_inflight".into(),
+            message: err.to_string(),
+        };
+        let value = serde_json::to_value(error).unwrap();
+        assert_eq!(
+            value.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["code", "message"]
+        );
+    }
+
+    #[test]
+    fn activate_preserves_non_synthetic_fifo_and_user_submission() {
+        let (mut runner, _peer) = actor_runner_for_unit_test();
+        let (data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
+        runner.data_rx = data_rx;
+        let (synthetic_reply, synthetic_completion) = std_mpsc::channel();
+        for command in [
+            PtyIoDataCommand::WriteUserInput {
+                bytes: Bytes::from_static(b"drop"),
+                origin: InputOrigin::Synthetic,
+                gate_epoch: 0,
+            },
+            PtyIoDataCommand::WriteUserInput {
+                bytes: Bytes::from_static(b"user"),
+                origin: InputOrigin::UserAttach,
+                gate_epoch: 0,
+            },
+            PtyIoDataCommand::WriteUserInput {
+                bytes: Bytes::from_static(b"internal"),
+                origin: InputOrigin::ActorInternal,
+                gate_epoch: 0,
+            },
+            PtyIoDataCommand::SubmitUserInput {
+                text: Bytes::from_static(b"drop-submission"),
+                enter: Bytes::from_static(b"\r"),
+                delay: Duration::ZERO,
+                echo: None,
+                reply: synthetic_reply,
+                origin: InputOrigin::Synthetic,
+                gate_epoch: 0,
+            },
+        ] {
+            data_tx.try_send(command).unwrap();
+        }
+        runner.input_gate.update(|inner| inner.closed = true);
+        let (reply, completion) = std_mpsc::sync_channel(1);
+        runner.handle_input_guard_barrier(InputGuardBarrier::Activate {
+            guard_id: "g".into(),
+            epoch: 1,
+            reply,
+            writer_reply: std_mpsc::sync_channel(1).0,
+        });
+        completion.recv().unwrap().unwrap();
+        assert!(crate::pty::input_guard::is_guard_cancelled_in_flight(
+            &synthetic_completion.recv().unwrap().unwrap_err()
+        ));
+        assert_eq!(
+            runner
+                .pending_writes
+                .iter()
+                .map(|write| write.bytes.as_ref())
+                .collect::<Vec<_>>(),
+            [b"user".as_slice(), b"internal".as_slice()]
+        );
+
+        let (user_reply, user_completion) = std_mpsc::channel();
+        runner.active_submission = Some(ActiveSubmission {
+            text: Bytes::from_static(b"user"),
+            enter: Bytes::from_static(b"\r"),
+            delay: Duration::ZERO,
+            echo: None,
+            attempts: 1,
+            phase: SubmissionPhase::AwaitingEcho(Instant::now() + Duration::from_secs(30)),
+            reply: user_reply,
+            origin: InputOrigin::UserAttach,
+            gate_epoch: 1,
+        });
+        let (reply, completion) = std_mpsc::sync_channel(1);
+        runner.handle_input_guard_barrier(InputGuardBarrier::Activate {
+            guard_id: "g".into(),
+            epoch: 1,
+            reply,
+            writer_reply: std_mpsc::sync_channel(1).0,
+        });
+        completion.recv().unwrap().unwrap();
+        assert!(runner.active_submission.is_some());
+        assert!(user_completion.try_recv().is_err());
+    }
+
+    #[test]
+    fn activate_after_release_replays_fresh_synthetic_in_fifo() {
+        let (mut runner, _peer) = actor_runner_for_unit_test();
+        let (data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
+        runner.data_rx = data_rx;
+        runner.input_gate.update(|inner| inner.closed = true);
+        runner.input_gate.update(|inner| inner.closed = false);
+        for command in [
+            PtyIoDataCommand::WriteUserInput {
+                bytes: Bytes::from_static(b"old"),
+                origin: InputOrigin::Synthetic,
+                gate_epoch: 0,
+            },
+            PtyIoDataCommand::WriteUserInput {
+                bytes: Bytes::from_static(b"user"),
+                origin: InputOrigin::UserAttach,
+                gate_epoch: 2,
+            },
+            PtyIoDataCommand::WriteUserInput {
+                bytes: Bytes::from_static(b"fresh"),
+                origin: InputOrigin::Synthetic,
+                gate_epoch: 2,
+            },
+        ] {
+            data_tx.try_send(command).unwrap();
+        }
+        let (reply, completion) = std_mpsc::sync_channel(1);
+        runner.handle_input_guard_barrier(InputGuardBarrier::Activate {
+            guard_id: "g".into(),
+            epoch: 2,
+            reply,
+            writer_reply: std_mpsc::sync_channel(1).0,
+        });
+        completion.recv().unwrap().unwrap();
+        assert_eq!(
+            runner
+                .pending_writes
+                .iter()
+                .map(|write| write.bytes.as_ref())
+                .collect::<Vec<_>>(),
+            [b"user".as_slice(), b"fresh".as_slice()]
+        );
     }
 }

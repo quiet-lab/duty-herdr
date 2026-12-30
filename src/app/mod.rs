@@ -3182,7 +3182,10 @@ mod tests {
         let (runtime, mut receiver) =
             crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 1);
         runtime
-            .try_send_bytes(bytes::Bytes::from_static(b"occupied"))
+            .try_send_bytes(
+                bytes::Bytes::from_static(b"occupied"),
+                crate::pty::input_guard::InputOrigin::Synthetic,
+            )
             .unwrap();
         app.terminal_runtimes.insert(terminal_id.clone(), runtime);
 

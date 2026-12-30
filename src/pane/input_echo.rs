@@ -18,7 +18,7 @@ const ECHO_TAIL_GRAPHEMES: usize = 24;
 /// Placeholders some agents print instead of a long or multi-line paste, already
 /// normalized: Claude Code shows `[Pasted text #1 +12 lines]`, Codex shows
 /// `[Pasted Content 1234 chars]`. A new placeholder confirms the paste like the text would.
-const PASTE_PLACEHOLDER_MARKERS: &[&str] = &["[Pastedtext#", "[PastedContent"];
+const PASTE_PLACEHOLDER_MARKERS: &[&str] = &["[Pastedtext#", "[PastedContent", "[paste#"];
 
 /// Bottom rows of the pane the probe reads. The tail spans at most two rows of the input
 /// line, and Claude Code and Codex draw a frame plus a few footer rows (status line, hints)
@@ -179,6 +179,21 @@ mod tests {
             counts("› [Pasted Content 1234 chars]", &needle).new_copies(before),
             1
         );
+    }
+
+    #[test]
+    fn lowercase_paste_placeholders_cover_lines_and_chars() {
+        let needle = echo_tail("line one\nline two\nline three");
+        let before = counts("> ", &needle);
+        assert_eq!(
+            counts("> [paste #1 +3 lines]", &needle).new_copies(before),
+            1
+        );
+        assert_eq!(
+            counts("> [paste #1 42 chars]", &needle).new_copies(before),
+            1
+        );
+        assert_eq!(normalize("[Paste #1 42 Chars]"), "[Paste#142Chars]");
     }
 
     #[tokio::test]

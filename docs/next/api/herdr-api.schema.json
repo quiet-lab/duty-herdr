@@ -3230,6 +3230,9 @@
             "pane_id": {
               "type": "string"
             },
+            "submit": {
+              "type": "boolean"
+            },
             "text": {
               "type": "string"
             }

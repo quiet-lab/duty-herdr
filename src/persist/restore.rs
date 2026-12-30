@@ -2513,7 +2513,10 @@ mod tests {
         while runtime.cwd().is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let _ = runtime.try_send_bytes(bytes::Bytes::from_static(b"exit\n"));
+        let _ = runtime.try_send_bytes(
+            bytes::Bytes::from_static(b"exit\n"),
+            crate::pty::input_guard::InputOrigin::ActorInternal,
+        );
     }
 
     #[tokio::test]
@@ -2552,7 +2555,10 @@ mod tests {
         while runtime.cwd().is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let _ = runtime.try_send_bytes(bytes::Bytes::from_static(b"exit\n"));
+        let _ = runtime.try_send_bytes(
+            bytes::Bytes::from_static(b"exit\n"),
+            crate::pty::input_guard::InputOrigin::ActorInternal,
+        );
     }
 
     #[tokio::test]

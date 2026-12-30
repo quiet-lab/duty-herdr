@@ -142,6 +142,9 @@ impl App {
                 Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
                     encode_error(id, "timeout", err.to_string())
                 }
+                Ok(Err(err)) if crate::pty::input_guard::is_guard_cancelled_in_flight(&err) => {
+                    encode_error(id, "input_guard_cancelled_inflight", err.to_string())
+                }
                 Ok(Err(err)) if is_agent_prompt_lost(&err) => {
                     encode_error(id, "agent_prompt_lost", err.to_string())
                 }
@@ -199,6 +202,16 @@ impl App {
         let Some(terminal) = self.state.terminals.get(&terminal_id) else {
             return Err(agent_not_found(id, &params.target));
         };
+        let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
+            return Err(agent_not_found(id, &params.target));
+        };
+        if runtime.input_gate().is_closed() {
+            return Err(encode_error(
+                id,
+                "input_guard_active",
+                "synthetic input is blocked by the active input guard",
+            ));
+        }
         if terminal.state == crate::detect::AgentState::Blocked {
             return Err(encode_error(
                 id,
@@ -215,9 +228,6 @@ impl App {
         if terminal.managed_agent_launch_pending() {
             return Err(agent_not_ready(id, &params.target));
         }
-        let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
-            return Err(agent_not_found(id, &params.target));
-        };
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return Err(encode_error(
                 id,
@@ -267,20 +277,21 @@ impl App {
             .wait
             .as_ref()
             .and_then(|wait| wait.submission_deadline);
+        let (mut text, enter) =
+            crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
         if expected_agent == crate::detect::Agent::GithubCopilot {
             // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
+            // Keep focus and text in one accepted command so the guard cannot close between them.
             let focus = match crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained) {
                 Ok(focus) => focus,
                 Err(err) => {
                     return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
                 }
             };
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(focus)) {
-                return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
-            }
+            let mut prefixed = focus;
+            prefixed.extend_from_slice(&text);
+            text = prefixed;
         }
-        let (text, enter) =
-            crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
         #[cfg(windows)]
         let text = if expected_agent == crate::detect::Agent::Codex {
             let mut text = text;
@@ -296,6 +307,7 @@ impl App {
             &params.text,
             AGENT_PROMPT_ECHO_TIMEOUT,
             AGENT_PROMPT_ECHO_RETRIES,
+            crate::pty::input_guard::InputOrigin::Synthetic,
         );
         #[cfg(windows)]
         let queued = runtime.queue_user_input_submission(
@@ -303,9 +315,9 @@ impl App {
             Bytes::from(enter),
             AGENT_PROMPT_SUBMIT_DELAY,
             submit_deadline,
+            crate::pty::input_guard::InputOrigin::Synthetic,
         );
-        let completion = queued
-            .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.to_string()))?;
+        let completion = queued.map_err(|err| encode_agent_submission_error(id.clone(), err))?;
         Ok((id, agent, completion))
     }
 
@@ -459,11 +471,43 @@ impl App {
             }
         };
         let bytes: Vec<u8> = encoded.into_iter().flatten().collect();
-        if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
-            return encode_error(id, "agent_send_keys_failed", err.to_string());
+        if let Err(err) = runtime.try_send_bytes(
+            Bytes::from(bytes),
+            crate::pty::input_guard::InputOrigin::Synthetic,
+        ) {
+            use crate::pty::input_guard::InputEnqueueError;
+            return match err {
+                InputEnqueueError::GuardRejectedBeforeEnqueue => encode_error(
+                    id,
+                    "input_guard_active",
+                    "synthetic input is blocked by the active input guard",
+                ),
+                InputEnqueueError::Full(_) => {
+                    encode_error(id, "pty_input_queue_full", "pty input queue is full")
+                }
+                InputEnqueueError::Closed(_) => {
+                    encode_error(id, "agent_send_keys_failed", "pty actor closed")
+                }
+            };
         }
 
         encode_success(id, ResponseResult::Ok {})
+    }
+}
+
+fn encode_agent_submission_error(id: String, err: std::io::Error) -> String {
+    if crate::pty::input_guard::is_guard_rejected_before_enqueue(&err) {
+        encode_error(
+            id,
+            "input_guard_active",
+            "synthetic input is blocked by the active input guard",
+        )
+    } else if err.kind() == std::io::ErrorKind::WouldBlock {
+        encode_error(id, "pty_input_queue_full", err.to_string())
+    } else if crate::pty::input_guard::is_guard_cancelled_in_flight(&err) {
+        encode_error(id, "input_guard_cancelled_inflight", err.to_string())
+    } else {
+        encode_error(id, "agent_prompt_failed", err.to_string())
     }
 }
 
@@ -974,6 +1018,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn agent_prompt_guard_precedes_blocked_and_accepts_no_copilot_prefix() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::GithubCopilot), AgentState::Blocked);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.input_gate().update(|inner| inner.closed = true);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req",
+            AgentPromptParams {
+                target: "reviewer".into(),
+                text: "unrelated prompt".into(),
+                wait: None,
+            },
+        );
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "input_guard_active");
+        assert!(rx.try_recv().is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn agent_prompt_focuses_copilot_before_submitting() {
@@ -996,12 +1068,9 @@ mod tests {
         );
         assert_eq!(
             next_pane_input(&mut rx).await,
-            Some(Bytes::from_static(b"\x1b[I"))
+            Some(Bytes::from_static(b"\x1b[I\x1b[200~A != B\x1b[201~"))
         );
-        assert_eq!(
-            next_pane_input(&mut rx).await,
-            Some(Bytes::from_static(b"\x1b[200~A != B\x1b[201~"))
-        );
+        assert!(rx.try_recv().is_err(), "focus and text use one command");
         echo_on_pane(&app, pane_id, b"> A != B");
         let response = response_rx
             .recv_timeout(Duration::from_secs(1))

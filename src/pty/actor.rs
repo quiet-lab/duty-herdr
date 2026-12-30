@@ -15,6 +15,12 @@ mod windows {
     use tokio::sync::{mpsc, oneshot};
     use tracing::{debug, warn};
 
+    use crate::pty::input_guard::{
+        guard_cancelled_inflight_error, is_guard_cancelled_in_flight, synthetic_blocked_now,
+        GuardRejectedBeforeEnqueue, InputEnqueueError, InputGuardBarrier, InputGuardBarriers,
+        InputOrigin, SyntheticInputGate,
+    };
+
     pub(crate) struct PtyReadResult {
         pub terminal_responses: Vec<Bytes>,
     }
@@ -43,24 +49,39 @@ mod windows {
         pub on_reader_exit: Option<ReaderExitCallback>,
     }
 
-    enum PtyIoDataCommand {
-        WriteUserInput(Bytes),
+    pub(crate) enum PtyIoDataCommand {
+        WriteUserInput {
+            bytes: Bytes,
+            origin: InputOrigin,
+            gate_epoch: u64,
+        },
         SubmitUserInput {
             text: Bytes,
             enter: Bytes,
             delay: Duration,
             deadline: Option<Instant>,
             reply: std_mpsc::Sender<std::io::Result<()>>,
+            origin: InputOrigin,
+            gate_epoch: u64,
         },
     }
 
-    enum PtyIoWriteCommand {
-        Write(Bytes),
+    pub(crate) enum PtyIoWriteCommand {
+        Write {
+            bytes: Bytes,
+            origin: InputOrigin,
+            gate_epoch: u64,
+        },
         SubmissionPart {
             bytes: Bytes,
             deadline: Option<Instant>,
             reply: oneshot::Sender<std::io::Result<()>>,
             enter_completion: Option<std_mpsc::Sender<()>>,
+            origin: InputOrigin,
+            gate_epoch: u64,
+        },
+        InputGuardBarrier {
+            reply: std_mpsc::SyncSender<()>,
         },
     }
 
@@ -69,7 +90,8 @@ mod windows {
         enter_completion: Option<std_mpsc::Receiver<()>>,
     }
 
-    enum PtyIoControlCommand {
+    pub(crate) enum PtyIoControlCommand {
+        InputGuardBarrier(InputGuardBarrier),
         Resize(PtyResizeRequest),
         Shutdown,
     }
@@ -81,36 +103,48 @@ mod windows {
         write_tx: std_mpsc::Sender<PtyIoWriteCommand>,
         response_order: Arc<Mutex<()>>,
         accepting: Arc<Mutex<InputAcceptance>>,
+        input_gate: Arc<SyntheticInputGate>,
     }
 
     impl PtyIoActorHandle {
         pub(crate) fn try_write_user_input(
             &self,
             bytes: Bytes,
-        ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-            if !self
+            origin: InputOrigin,
+        ) -> Result<(), InputEnqueueError> {
+            crate::pty::input_guard::audit_forced_origin(&origin);
+            let accepting = self
                 .accepting
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .accepting
-            {
-                return Err(mpsc::error::TrySendError::Closed(bytes));
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !accepting.accepting {
+                return Err(InputEnqueueError::Closed(bytes));
             }
+            let inner = self
+                .input_gate
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
+                return Err(InputEnqueueError::GuardRejectedBeforeEnqueue);
+            }
+            let gate_epoch = inner.write_epoch;
             self.data_tx
-                .try_send(PtyIoDataCommand::WriteUserInput(bytes))
+                .try_send(PtyIoDataCommand::WriteUserInput {
+                    bytes,
+                    origin,
+                    gate_epoch,
+                })
                 .map_err(|err| match err {
-                    mpsc::error::TrySendError::Full(command) => {
-                        let PtyIoDataCommand::WriteUserInput(bytes) = command else {
-                            unreachable!("queued write returned another command")
-                        };
-                        mpsc::error::TrySendError::Full(bytes)
-                    }
-                    mpsc::error::TrySendError::Closed(command) => {
-                        let PtyIoDataCommand::WriteUserInput(bytes) = command else {
-                            unreachable!("queued write returned another command")
-                        };
-                        mpsc::error::TrySendError::Closed(bytes)
-                    }
+                    mpsc::error::TrySendError::Full(PtyIoDataCommand::WriteUserInput {
+                        bytes,
+                        ..
+                    }) => InputEnqueueError::Full(bytes),
+                    mpsc::error::TrySendError::Closed(PtyIoDataCommand::WriteUserInput {
+                        bytes,
+                        ..
+                    }) => InputEnqueueError::Closed(bytes),
+                    _ => unreachable!("queued write returned another command"),
                 })
         }
 
@@ -120,6 +154,7 @@ mod windows {
             enter: Bytes,
             delay: Duration,
             deadline: Option<Instant>,
+            origin: InputOrigin,
         ) -> std::io::Result<std_mpsc::Receiver<std::io::Result<()>>> {
             let accepting = self
                 .accepting
@@ -131,6 +166,19 @@ mod windows {
                     "pty actor closed",
                 ));
             }
+            crate::pty::input_guard::audit_forced_origin(&origin);
+            let inner = self
+                .input_gate
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    GuardRejectedBeforeEnqueue,
+                ));
+            }
+            let gate_epoch = inner.write_epoch;
             let (reply_tx, reply_rx) = std_mpsc::channel();
             self.data_tx
                 .try_send(PtyIoDataCommand::SubmitUserInput {
@@ -139,6 +187,8 @@ mod windows {
                     delay,
                     deadline,
                     reply: reply_tx,
+                    origin,
+                    gate_epoch,
                 })
                 .map_err(|err| match err {
                     mpsc::error::TrySendError::Full(_) => std::io::Error::new(
@@ -152,13 +202,42 @@ mod windows {
             Ok(reply_rx)
         }
 
+        pub(crate) fn input_gate(&self) -> Arc<SyntheticInputGate> {
+            Arc::clone(&self.input_gate)
+        }
+
+        pub(crate) fn input_guard_barriers(&self) -> InputGuardBarriers {
+            InputGuardBarriers::new(self.control_tx.clone(), self.write_tx.clone(), || {})
+        }
+
+        fn send_write(&self, bytes: Bytes, origin: InputOrigin) -> std::io::Result<()> {
+            let inner = self
+                .input_gate
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    GuardRejectedBeforeEnqueue,
+                ));
+            }
+            self.write_tx
+                .send(PtyIoWriteCommand::Write {
+                    bytes,
+                    origin,
+                    gate_epoch: inner.write_epoch,
+                })
+                .map_err(|_| pty_actor_closed())
+        }
+
         pub(crate) fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
             let _order = self
                 .response_order
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(bytes) = response().filter(|bytes| !bytes.is_empty()) {
-                let _ = self.write_tx.send(PtyIoWriteCommand::Write(bytes));
+                let _ = self.send_write(bytes, InputOrigin::ActorInternal);
             }
         }
 
@@ -221,21 +300,24 @@ mod windows {
             let (control_tx, control_rx) = std_mpsc::channel::<PtyIoControlCommand>();
             let (write_tx, write_rx) = std_mpsc::channel::<PtyIoWriteCommand>();
             let response_order = Arc::new(Mutex::new(()));
+            let input_gate = SyntheticInputGate::new(pane_id);
             let accepting = Arc::new(Mutex::new(InputAcceptance {
                 accepting: !initially_quiesced,
                 enter_completion: None,
             }));
 
+            let writer_gate = Arc::clone(&input_gate);
             crate::thread_spawn::spawn_named("herdr-pty-writer", move || {
-                run_writer(&mut writer, write_rx);
+                run_writer(&mut writer, write_rx, writer_gate);
                 debug!(pane_id, "windows pty writer thread exiting");
             })?;
 
             {
                 let write_tx = write_tx.clone();
                 let accepting = Arc::clone(&accepting);
+                let input_gate = Arc::clone(&input_gate);
                 tokio::spawn(async move {
-                    run_input_forwarder(&mut data_rx, write_tx, accepting).await;
+                    run_input_forwarder(&mut data_rx, write_tx, accepting, input_gate).await;
                     debug!(pane_id, "windows pty input task exiting");
                 });
             }
@@ -243,6 +325,7 @@ mod windows {
             {
                 let write_tx = write_tx.clone();
                 let response_order = Arc::clone(&response_order);
+                let input_gate = Arc::clone(&input_gate);
                 crate::thread_spawn::spawn_named("herdr-pty-reader", move || {
                     let mut buf = [0u8; 8192];
                     loop {
@@ -253,8 +336,15 @@ mod windows {
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                                 let result = on_read(&buf[..n]);
+                                let gate = Arc::clone(&input_gate);
                                 if result.terminal_responses.into_iter().any(|response| {
-                                    write_tx.send(PtyIoWriteCommand::Write(response)).is_err()
+                                    send_write_command(
+                                        &write_tx,
+                                        &gate,
+                                        response,
+                                        InputOrigin::ActorInternal,
+                                    )
+                                    .is_err()
                                 }) {
                                     break;
                                 }
@@ -274,6 +364,7 @@ mod windows {
 
             {
                 let write_tx = write_tx.clone();
+                let input_gate = Arc::clone(&input_gate);
                 crate::thread_spawn::spawn_named("herdr-pty-control", move || {
                     for command in control_rx {
                         match command {
@@ -288,10 +379,36 @@ mod windows {
                                     warn!(pane_id, err = %err, "windows pty resize failed");
                                 }
                                 if request.terminal_responses.into_iter().any(|response| {
-                                    write_tx.send(PtyIoWriteCommand::Write(response)).is_err()
+                                    send_write_command(
+                                        &write_tx,
+                                        &input_gate,
+                                        response,
+                                        InputOrigin::ActorInternal,
+                                    )
+                                    .is_err()
                                 }) {
                                     break;
                                 }
+                            }
+                            PtyIoControlCommand::InputGuardBarrier(barrier) => {
+                                let (reply, writer_reply) = match barrier {
+                                    InputGuardBarrier::Activate {
+                                        reply,
+                                        writer_reply,
+                                        ..
+                                    }
+                                    | InputGuardBarrier::Deactivate {
+                                        reply,
+                                        writer_reply,
+                                        ..
+                                    } => (reply, writer_reply),
+                                };
+                                let result = write_tx
+                                    .send(PtyIoWriteCommand::InputGuardBarrier {
+                                        reply: writer_reply,
+                                    })
+                                    .map_err(|_| pty_actor_closed());
+                                let _ = reply.send(result);
                             }
                             PtyIoControlCommand::Shutdown => break,
                         }
@@ -306,28 +423,89 @@ mod windows {
                 write_tx,
                 response_order,
                 accepting,
+                input_gate,
             })
         }
     }
 
-    fn run_writer(writer: &mut impl Write, write_rx: std_mpsc::Receiver<PtyIoWriteCommand>) {
+    fn send_write_command(
+        write_tx: &std_mpsc::Sender<PtyIoWriteCommand>,
+        gate: &Arc<SyntheticInputGate>,
+        bytes: Bytes,
+        origin: InputOrigin,
+    ) -> std::io::Result<()> {
+        let inner = gate
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                GuardRejectedBeforeEnqueue,
+            ));
+        }
+        write_tx
+            .send(PtyIoWriteCommand::Write {
+                bytes,
+                origin,
+                gate_epoch: inner.write_epoch,
+            })
+            .map_err(|_| pty_actor_closed())
+    }
+
+    fn writer_command_blocked(
+        gate: &Arc<SyntheticInputGate>,
+        origin: &InputOrigin,
+        gate_epoch: u64,
+    ) -> bool {
+        let inner = gate
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        synthetic_blocked_now(origin, gate_epoch, &inner)
+    }
+
+    fn run_writer(
+        writer: &mut impl Write,
+        write_rx: std_mpsc::Receiver<PtyIoWriteCommand>,
+        gate: Arc<SyntheticInputGate>,
+    ) {
         for command in write_rx {
             let result = match command {
-                PtyIoWriteCommand::Write(bytes) => write_and_flush(writer, &bytes),
+                PtyIoWriteCommand::InputGuardBarrier { reply } => {
+                    let _ = reply.send(());
+                    continue;
+                }
+                PtyIoWriteCommand::Write {
+                    bytes,
+                    origin,
+                    gate_epoch,
+                } => {
+                    if writer_command_blocked(&gate, &origin, gate_epoch) {
+                        debug!("windows PTY write discarded by input guard");
+                        continue;
+                    }
+                    write_and_flush(writer, &bytes)
+                }
                 PtyIoWriteCommand::SubmissionPart {
                     bytes,
                     deadline,
                     reply,
                     enter_completion,
+                    origin,
+                    gate_epoch,
                 } => {
-                    let result = if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    let result = if writer_command_blocked(&gate, &origin, gate_epoch) {
+                        Err(guard_cancelled_inflight_error())
+                    } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         Err(input_submission_timed_out())
                     } else {
                         write_and_flush(writer, &bytes)
                     };
-                    let failed = result
-                        .as_ref()
-                        .is_err_and(|err| err.kind() != std::io::ErrorKind::TimedOut);
+                    let failed = result.as_ref().is_err_and(|err| {
+                        err.kind() != std::io::ErrorKind::TimedOut
+                            && !is_guard_cancelled_in_flight(err)
+                    });
                     // Wake synchronous shutdown directly; it may be blocking the executor
                     // worker that would otherwise receive the async acknowledgement.
                     drop(enter_completion);
@@ -348,11 +526,30 @@ mod windows {
         data_rx: &mut mpsc::Receiver<PtyIoDataCommand>,
         write_tx: std_mpsc::Sender<PtyIoWriteCommand>,
         accepting: Arc<Mutex<InputAcceptance>>,
+        gate: Arc<SyntheticInputGate>,
     ) {
         while let Some(command) = data_rx.recv().await {
             match command {
-                PtyIoDataCommand::WriteUserInput(bytes) => {
-                    if write_tx.send(PtyIoWriteCommand::Write(bytes)).is_err() {
+                PtyIoDataCommand::WriteUserInput {
+                    bytes,
+                    origin,
+                    gate_epoch,
+                } => {
+                    if let InputOrigin::SyntheticForce { audit_id } = &origin {
+                        warn!(audit_id, "forced synthetic PTY input command");
+                    }
+                    if writer_command_blocked(&gate, &origin, gate_epoch) {
+                        debug!("windows queued PTY input discarded by input guard");
+                        continue;
+                    }
+                    if write_tx
+                        .send(PtyIoWriteCommand::Write {
+                            bytes,
+                            origin,
+                            gate_epoch,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -362,7 +559,12 @@ mod windows {
                     delay,
                     deadline,
                     reply,
+                    origin,
+                    gate_epoch,
                 } => {
+                    if let InputOrigin::SyntheticForce { audit_id } = &origin {
+                        warn!(audit_id, "forced synthetic PTY submission command");
+                    }
                     let result = if deadline.is_some_and(|deadline| {
                         deadline.saturating_duration_since(Instant::now()) <= delay
                     }) {
@@ -371,19 +573,40 @@ mod windows {
                         let text_deadline =
                             deadline.and_then(|deadline| deadline.checked_sub(delay));
                         async {
-                            write_submission_part(&write_tx, text, text_deadline, None).await?;
-                            // A started text write is committed. Finish Enter even if the caller
-                            // stops waiting so a timeout cannot leave a partial prompt.
+                            write_submission_part(
+                                &write_tx,
+                                text,
+                                text_deadline,
+                                None,
+                                &gate,
+                                &origin,
+                                gate_epoch,
+                            )
+                            .await?;
                             if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
+                                let mut closed = gate.closed_watch.subscribe();
+                                tokio::select! {
+                                    _ = tokio::time::sleep(delay) => {}
+                                    _ = closed.changed() => {}
+                                }
                             }
-                            write_submission_part(&write_tx, enter, None, Some(&accepting)).await
+                            write_submission_part(
+                                &write_tx,
+                                enter,
+                                None,
+                                Some(&accepting),
+                                &gate,
+                                &origin,
+                                gate_epoch,
+                            )
+                            .await
                         }
                         .await
                     };
-                    let failed = result
-                        .as_ref()
-                        .is_err_and(|err| err.kind() != std::io::ErrorKind::TimedOut);
+                    let failed = result.as_ref().is_err_and(|err| {
+                        err.kind() != std::io::ErrorKind::TimedOut
+                            && !is_guard_cancelled_in_flight(err)
+                    });
                     let _ = reply.send(result);
                     if failed {
                         break;
@@ -398,6 +621,9 @@ mod windows {
         bytes: Bytes,
         deadline: Option<Instant>,
         accepting: Option<&Arc<Mutex<InputAcceptance>>>,
+        gate: &Arc<SyntheticInputGate>,
+        origin: &InputOrigin,
+        gate_epoch: u64,
     ) -> std::io::Result<()> {
         let completion = {
             let (reply, completion) = oneshot::channel();
@@ -416,12 +642,21 @@ mod windows {
             } else {
                 None
             };
+            let inner = gate
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if synthetic_blocked_now(origin, gate_epoch, &inner) {
+                return Err(guard_cancelled_inflight_error());
+            }
             write_tx
                 .send(PtyIoWriteCommand::SubmissionPart {
                     bytes,
                     deadline,
                     reply,
                     enter_completion,
+                    origin: origin.clone(),
+                    gate_epoch,
                 })
                 .map_err(|_| pty_actor_closed())?;
             completion
@@ -533,22 +768,32 @@ mod windows {
                     delay,
                     deadline,
                     reply: reply_tx,
+                    origin: InputOrigin::UserAttach,
+                    gate_epoch: 0,
                 })
                 .unwrap();
             data_tx
-                .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                    b"user",
-                )))
+                .try_send(PtyIoDataCommand::WriteUserInput {
+                    bytes: Bytes::from_static(b"user"),
+                    origin: InputOrigin::UserAttach,
+                    gate_epoch: 0,
+                })
                 .unwrap();
             let writer_thread = std::thread::spawn(move || {
-                run_writer(&mut writer, write_rx);
+                run_writer(&mut writer, write_rx, SyntheticInputGate::new(1));
                 writer
             });
             let input_write_tx = write_tx.clone();
             let input_accepting = Arc::clone(&accepting);
             let runtime = test_runtime();
             let input_task = runtime.spawn(async move {
-                run_input_forwarder(&mut data_rx, input_write_tx, input_accepting).await
+                run_input_forwarder(
+                    &mut data_rx,
+                    input_write_tx,
+                    input_accepting,
+                    SyntheticInputGate::new(1),
+                )
+                .await
             });
             flushed_rx.recv().expect("prompt was flushed");
             during_delay(&write_tx, &accepting);
@@ -564,7 +809,11 @@ mod windows {
             let delay = Duration::from_millis(30);
             let (writer, result) = run_recorded_submission(None, delay, None, |write_tx, _| {
                 write_tx
-                    .send(PtyIoWriteCommand::Write(Bytes::from_static(b"response")))
+                    .send(PtyIoWriteCommand::Write {
+                        bytes: Bytes::from_static(b"response"),
+                        origin: InputOrigin::ActorInternal,
+                        gate_epoch: 0,
+                    })
                     .unwrap();
             });
             result.expect("submission succeeds");
@@ -624,6 +873,8 @@ mod windows {
                     delay: Duration::from_millis(30),
                     deadline: None,
                     reply: first_reply_tx,
+                    origin: InputOrigin::UserAttach,
+                    gate_epoch: 0,
                 })
                 .unwrap();
             data_tx
@@ -633,17 +884,25 @@ mod windows {
                     delay: Duration::ZERO,
                     deadline: Some(Instant::now() + Duration::from_millis(10)),
                     reply: expired_reply_tx,
+                    origin: InputOrigin::UserAttach,
+                    gate_epoch: 0,
                 })
                 .unwrap();
 
             let writer_thread = std::thread::spawn(move || {
-                run_writer(&mut writer, write_rx);
+                run_writer(&mut writer, write_rx, SyntheticInputGate::new(1));
                 writer
             });
             let input_write_tx = write_tx.clone();
             let runtime = test_runtime();
             let input_task = runtime.spawn(async move {
-                run_input_forwarder(&mut data_rx, input_write_tx, accepting).await
+                run_input_forwarder(
+                    &mut data_rx,
+                    input_write_tx,
+                    accepting,
+                    SyntheticInputGate::new(1),
+                )
+                .await
             });
             first_reply_rx.recv().unwrap().unwrap();
             let err = expired_reply_rx.recv().unwrap().unwrap_err();
@@ -676,16 +935,26 @@ mod windows {
                     delay: Duration::from_millis(20),
                     deadline: Some(deadline),
                     reply: reply_tx,
+                    origin: InputOrigin::UserAttach,
+                    gate_epoch: 0,
                 })
                 .unwrap();
             data_tx
-                .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                    b"after",
-                )))
+                .try_send(PtyIoDataCommand::WriteUserInput {
+                    bytes: Bytes::from_static(b"after"),
+                    origin: InputOrigin::UserAttach,
+                    gate_epoch: 0,
+                })
                 .unwrap();
             drop(data_tx);
             let forwarder = tokio::spawn(async move {
-                run_input_forwarder(&mut data_rx, write_tx, input_acceptance(true)).await
+                run_input_forwarder(
+                    &mut data_rx,
+                    write_tx,
+                    input_acceptance(true),
+                    SyntheticInputGate::new(1),
+                )
+                .await
             });
 
             let PtyIoWriteCommand::SubmissionPart { bytes, reply, .. } =
@@ -705,6 +974,7 @@ mod windows {
                 deadline,
                 reply,
                 enter_completion,
+                ..
             } = next_write_command(&write_rx).await
             else {
                 panic!("queued user input cannot overtake Enter");
@@ -718,7 +988,7 @@ mod windows {
             drop(enter_completion);
             reply.send(Ok(())).unwrap();
             forwarder.await.unwrap();
-            let PtyIoWriteCommand::Write(bytes) = write_rx.try_recv().unwrap() else {
+            let PtyIoWriteCommand::Write { bytes, .. } = write_rx.try_recv().unwrap() else {
                 panic!("ordinary user input follows Enter");
             };
             assert_eq!(bytes, b"after".as_slice());
@@ -738,6 +1008,7 @@ mod windows {
                     write_tx: write_tx.clone(),
                     response_order: Arc::new(Mutex::new(())),
                     accepting: Arc::clone(&accepting),
+                    input_gate: SyntheticInputGate::new(1),
                 };
                 let input_accepting = Arc::clone(&accepting);
                 let input_task = runtime.spawn(async move {
@@ -746,6 +1017,9 @@ mod windows {
                         Bytes::from_static(b"\r"),
                         None,
                         Some(&input_accepting),
+                        &SyntheticInputGate::new(1),
+                        &InputOrigin::UserAttach,
+                        0,
                     )
                     .await
                 });
@@ -799,7 +1073,7 @@ mod windows {
                     let (writer_tx, writer_rx) = std_mpsc::channel();
                     writer_tx.send(command).unwrap();
                     drop(writer_tx);
-                    run_writer(&mut writer, writer_rx);
+                    run_writer(&mut writer, writer_rx, SyntheticInputGate::new(1));
                 }
                 shutdown_done_rx
                     .recv_timeout(Duration::from_secs(2))
@@ -812,22 +1086,134 @@ mod windows {
             }
         }
 
+        #[test]
+        fn writer_discards_stale_synthetic_and_cancels_submission() {
+            let (flushed_tx, _flushed_rx) = std_mpsc::channel();
+            let mut writer = RecordingWriter {
+                writes: Vec::new(),
+                flushes: Vec::new(),
+                fail_after: None,
+                flushed: flushed_tx,
+            };
+            let gate = SyntheticInputGate::new(1);
+            gate.update(|inner| inner.closed = true);
+            gate.update(|inner| inner.closed = false);
+            let (write_tx, write_rx) = std_mpsc::channel();
+            let (reply, completion) = oneshot::channel();
+            for command in [
+                PtyIoWriteCommand::Write {
+                    bytes: Bytes::from_static(b"old"),
+                    origin: InputOrigin::Synthetic,
+                    gate_epoch: 0,
+                },
+                PtyIoWriteCommand::Write {
+                    bytes: Bytes::from_static(b"user"),
+                    origin: InputOrigin::UserAttach,
+                    gate_epoch: 0,
+                },
+                PtyIoWriteCommand::Write {
+                    bytes: Bytes::from_static(b"fresh"),
+                    origin: InputOrigin::Synthetic,
+                    gate_epoch: 2,
+                },
+                PtyIoWriteCommand::SubmissionPart {
+                    bytes: Bytes::from_static(b"cancel"),
+                    deadline: None,
+                    reply,
+                    enter_completion: None,
+                    origin: InputOrigin::Synthetic,
+                    gate_epoch: 0,
+                },
+            ] {
+                write_tx.send(command).unwrap();
+            }
+            drop(write_tx);
+            run_writer(&mut writer, write_rx, gate);
+            assert_eq!(
+                writer
+                    .writes
+                    .iter()
+                    .map(|write| write.0.as_slice())
+                    .collect::<Vec<_>>(),
+                [b"user".as_slice(), b"fresh".as_slice()]
+            );
+            let err = completion.blocking_recv().unwrap().unwrap_err();
+            assert!(is_guard_cancelled_in_flight(&err));
+        }
+
+        #[tokio::test]
+        async fn forwarder_gate_cancellation_prevents_enter() {
+            let gate = SyntheticInputGate::new(1);
+            let (data_tx, mut data_rx) = mpsc::channel(1);
+            let (write_tx, write_rx) = std_mpsc::channel();
+            let (reply_tx, reply_rx) = std_mpsc::channel();
+            data_tx
+                .try_send(PtyIoDataCommand::SubmitUserInput {
+                    text: Bytes::from_static(b"prompt"),
+                    enter: Bytes::from_static(b"\r"),
+                    delay: Duration::from_secs(30),
+                    deadline: None,
+                    reply: reply_tx,
+                    origin: InputOrigin::Synthetic,
+                    gate_epoch: 0,
+                })
+                .unwrap();
+            let forwarder_gate = Arc::clone(&gate);
+            let forwarder = tokio::spawn(async move {
+                run_input_forwarder(
+                    &mut data_rx,
+                    write_tx,
+                    input_acceptance(true),
+                    forwarder_gate,
+                )
+                .await;
+            });
+            let PtyIoWriteCommand::SubmissionPart { reply, .. } =
+                next_write_command(&write_rx).await
+            else {
+                panic!("text must be first");
+            };
+            reply.send(Ok(())).unwrap();
+            gate.update(|inner| inner.closed = true);
+            let err = tokio::task::spawn_blocking(move || reply_rx.recv().unwrap().unwrap_err())
+                .await
+                .unwrap();
+            assert!(is_guard_cancelled_in_flight(&err));
+            assert!(write_rx.try_recv().is_err(), "Enter must not be queued");
+            drop(data_tx);
+            forwarder.await.unwrap();
+        }
+
         #[tokio::test]
         async fn enter_rejects_quiesced_actor_and_failed_enqueue_releases_shutdown_wait() {
             let (write_tx, write_rx) = std_mpsc::channel();
             let accepting = input_acceptance(false);
-            let error =
-                write_submission_part(&write_tx, Bytes::from_static(b"\r"), None, Some(&accepting))
-                    .await
-                    .unwrap_err();
+            let error = write_submission_part(
+                &write_tx,
+                Bytes::from_static(b"\r"),
+                None,
+                Some(&accepting),
+                &SyntheticInputGate::new(1),
+                &InputOrigin::UserAttach,
+                0,
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
             assert!(write_rx.try_recv().is_err());
             accepting.lock().unwrap().accepting = true;
             drop(write_rx);
-            let error =
-                write_submission_part(&write_tx, Bytes::from_static(b"\r"), None, Some(&accepting))
-                    .await
-                    .unwrap_err();
+            let error = write_submission_part(
+                &write_tx,
+                Bytes::from_static(b"\r"),
+                None,
+                Some(&accepting),
+                &SyntheticInputGate::new(1),
+                &InputOrigin::UserAttach,
+                0,
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
             let completion = accepting.lock().unwrap().enter_completion.take().unwrap();
             assert!(matches!(

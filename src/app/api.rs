@@ -922,7 +922,7 @@ impl App {
     }
 
     pub(crate) fn sync_focus_events(&mut self) {
-        self.sync_focus_events_with_outer_event(None);
+        self.sync_focus_events_with_origin(None, crate::pty::input_guard::InputOrigin::UserAttach);
     }
 
     pub(crate) fn accept_current_focus_without_events(&mut self) {
@@ -977,9 +977,10 @@ impl App {
         }
     }
 
-    fn sync_focus_events_with_outer_event(
+    fn sync_focus_events_with_origin(
         &mut self,
         outer_event: Option<crate::ghostty::FocusEvent>,
+        origin: crate::pty::input_guard::InputOrigin,
     ) {
         let current_focus = self.state.active.and_then(|idx| {
             self.state
@@ -989,13 +990,18 @@ impl App {
         });
         if current_focus == self.last_focus {
             if let (Some((ws_idx, pane_id)), Some(event)) = (current_focus, outer_event) {
-                self.send_pane_focus_event(ws_idx, pane_id, event);
+                self.send_pane_focus_event(ws_idx, pane_id, event, origin.clone());
             }
             return;
         }
 
         if let Some((ws_idx, pane_id)) = self.last_focus {
-            self.send_pane_focus_event(ws_idx, pane_id, crate::ghostty::FocusEvent::Lost);
+            self.send_pane_focus_event(
+                ws_idx,
+                pane_id,
+                crate::ghostty::FocusEvent::Lost,
+                origin.clone(),
+            );
         }
         if let Some((ws_idx, pane_id)) = current_focus {
             let event = outer_event.unwrap_or_else(|| {
@@ -1005,7 +1011,7 @@ impl App {
                     crate::ghostty::FocusEvent::Gained
                 }
             });
-            self.send_pane_focus_event(ws_idx, pane_id, event);
+            self.send_pane_focus_event(ws_idx, pane_id, event, origin);
             self.emit_focus_api_events(ws_idx, pane_id);
         }
 
@@ -1017,6 +1023,7 @@ impl App {
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
         event: crate::ghostty::FocusEvent,
+        origin: crate::pty::input_guard::InputOrigin,
     ) {
         let Some(runtime) = self.state.workspaces.get(ws_idx).and_then(|_| {
             self.state
@@ -1024,7 +1031,7 @@ impl App {
         }) else {
             return;
         };
-        runtime.try_send_focus_event(event);
+        runtime.try_send_focus_event(event, origin);
     }
 
     #[cfg(test)]

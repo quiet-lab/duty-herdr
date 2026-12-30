@@ -356,11 +356,17 @@ crate::cli::projection::cli_params! {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 crate::cli::projection::cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct PaneSendTextParams => PaneSendTextProjection {
         pub pane_id: String => Field::new(String::new()).input(binding::pane_id()),
         pub text: String => Field::new(String::new()).input(binding::joined("text", "TEXT")),
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub submit: bool => Field::new(false),
     }
 }
 

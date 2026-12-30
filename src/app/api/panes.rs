@@ -2001,8 +2001,38 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
-        if let Err(err) = runtime.try_send_bytes(Bytes::from(params.text)) {
-            return encode_error(id, "pane_send_failed", err.to_string());
+        if params.submit {
+            let (text, enter) =
+                super::super::api_helpers::encode_api_submission_parts(runtime, &params.text);
+            #[cfg(unix)]
+            let queued = runtime.queue_echo_confirmed_submission(
+                Bytes::from(text),
+                Bytes::from(enter),
+                &params.text,
+                if cfg!(test) {
+                    std::time::Duration::from_secs(30)
+                } else {
+                    std::time::Duration::from_secs(5)
+                },
+                1,
+                crate::pty::input_guard::InputOrigin::Synthetic,
+            );
+            #[cfg(windows)]
+            let queued = runtime.queue_user_input_submission(
+                Bytes::from(text),
+                Bytes::from(enter),
+                std::time::Duration::from_millis(300),
+                None,
+                crate::pty::input_guard::InputOrigin::Synthetic,
+            );
+            if let Err(err) = queued {
+                return encode_pane_submission_error(id, err);
+            }
+        } else if let Err(err) = runtime.try_send_bytes(
+            Bytes::from(params.text),
+            crate::pty::input_guard::InputOrigin::Synthetic,
+        ) {
+            return encode_pane_enqueue_error(id, err);
         }
 
         encode_success(id, ResponseResult::Ok {})
@@ -2030,8 +2060,11 @@ impl App {
         if let Err(err) = runtime.validate_input_submission(&bytes) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
-        if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
-            return encode_error(id, "pane_send_failed", err.to_string());
+        if let Err(err) = runtime.try_send_bytes(
+            Bytes::from(bytes),
+            crate::pty::input_guard::InputOrigin::Synthetic,
+        ) {
+            return encode_pane_enqueue_error(id, err);
         }
 
         encode_success(id, ResponseResult::Ok {})
@@ -2128,10 +2161,15 @@ impl App {
             Ok(encoded_keys) => encoded_keys,
             Err(key) => return encode_error(id, "invalid_key", format!("unsupported key {key}")),
         };
-        for bytes in encoded_keys.into_iter().filter(|bytes| !bytes.is_empty()) {
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
-                return encode_error(id, "pane_send_failed", err.to_string());
-            }
+        let bytes: Vec<u8> = encoded_keys.into_iter().flatten().collect();
+        if bytes.is_empty() {
+            return encode_success(id, ResponseResult::Ok {});
+        }
+        if let Err(err) = runtime.try_send_bytes(
+            Bytes::from(bytes),
+            crate::pty::input_guard::InputOrigin::Synthetic,
+        ) {
+            return encode_pane_enqueue_error(id, err);
         }
 
         encode_success(id, ResponseResult::Ok {})
@@ -2165,6 +2203,40 @@ fn normalize_state_labels(
         })
         .filter_map(Result::transpose)
         .collect()
+}
+
+fn encode_pane_enqueue_error(
+    id: String,
+    err: crate::pty::input_guard::InputEnqueueError,
+) -> String {
+    use crate::pty::input_guard::InputEnqueueError;
+    match err {
+        InputEnqueueError::GuardRejectedBeforeEnqueue => encode_error(
+            id,
+            "input_guard_active",
+            "synthetic input is blocked by the active input guard",
+        ),
+        InputEnqueueError::Full(_) => {
+            encode_error(id, "pty_input_queue_full", "pty input queue is full")
+        }
+        InputEnqueueError::Closed(_) => encode_error(id, "pane_send_failed", "pty actor closed"),
+    }
+}
+
+fn encode_pane_submission_error(id: String, err: std::io::Error) -> String {
+    if crate::pty::input_guard::is_guard_rejected_before_enqueue(&err) {
+        encode_error(
+            id,
+            "input_guard_active",
+            "synthetic input is blocked by the active input guard",
+        )
+    } else if err.kind() == std::io::ErrorKind::WouldBlock {
+        encode_error(id, "pty_input_queue_full", err.to_string())
+    } else if crate::pty::input_guard::is_guard_cancelled_in_flight(&err) {
+        encode_error(id, "input_guard_cancelled_inflight", err.to_string())
+    } else {
+        encode_error(id, "pane_send_failed", err.to_string())
+    }
 }
 
 fn pane_not_found(id: String, pane_id: &str) -> String {
@@ -2509,6 +2581,69 @@ mod tests {
         response.error.code
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_pane_send_text_submit_uses_one_bracketed_submission() {
+        let (mut app, pane_id) = app_with_test_workspace();
+        let internal_pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes(b"\x1b[?2004h");
+        app.state.insert_test_runtime(internal_pane_id, runtime);
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "req",
+            "method": "pane.send_text",
+            "params": {"pane_id": pane_id, "text": "one\ntwo", "submit": true}
+        }))
+        .unwrap();
+
+        let response = app.handle_api_request(request);
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap(),
+            Some(Bytes::from_static(b"\x1b[200~one\ntwo\x1b[201~"))
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_send_text_guard_rejects_raw_and_submit_before_enqueue() {
+        let (mut app, pane_id) = app_with_test_workspace();
+        let internal_pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.input_gate().update(|inner| inner.closed = true);
+        app.state.insert_test_runtime(internal_pane_id, runtime);
+        for submit in [false, true] {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "req",
+                "method": "pane.send_text",
+                "params": {"pane_id": pane_id, "text": "one\ntwo", "submit": submit}
+            }))
+            .unwrap();
+            let response = app.handle_api_request(request);
+            let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+            assert_eq!(error.error.code, "input_guard_active");
+            let value = serde_json::to_value(error.error).unwrap();
+            assert_eq!(value.as_object().unwrap().len(), 2);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_focus_succeeds_without_synthetic_focus_bytes() {
+        let (mut app, pane_id) = app_with_test_workspace();
+        let internal_pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.input_gate().update(|inner| inner.closed = true);
+        app.state.insert_test_runtime(internal_pane_id, runtime);
+        let response = app.handle_pane_focus("req".into(), PaneTarget { pane_id });
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(success.result, ResponseResult::PaneInfo { .. }));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn api_pane_send_keys_accepts_control_navigation_chords() {
         let (mut app, pane_id, mut rx) = app_with_send_key_runtime(4);
@@ -2529,10 +2664,10 @@ mod tests {
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(success.id, "req");
         assert_eq!(success.result, ResponseResult::Ok {});
-        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from(vec![0x08]));
-        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from(vec![0x0a]));
-        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from(vec![0x0b]));
-        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from(vec![0x0c]));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            bytes::Bytes::from(vec![0x08, 0x0a, 0x0b, 0x0c])
+        );
         assert!(rx.try_recv().is_err());
     }
 
@@ -2914,9 +3049,10 @@ mod tests {
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(success.id, "req");
         assert_eq!(success.result, ResponseResult::Ok {});
-        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from(vec![0x03]));
-        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from(vec![0x03]));
-        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from(vec![0x03]));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            bytes::Bytes::from(vec![0x03, 0x03, 0x03])
+        );
         assert!(rx.try_recv().is_err());
     }
 

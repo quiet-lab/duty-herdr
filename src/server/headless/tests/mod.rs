@@ -3736,7 +3736,10 @@ async fn client_shell_split_echo_bypasses_cadence_with_bounded_visible_burst() {
             .runtime_for_pane_in_workspace(&server.app.terminal_runtimes, 0, pane_id)
             .unwrap();
         runtime
-            .try_send_bytes(Bytes::from_static(b"queued"))
+            .try_send_bytes(
+                Bytes::from_static(b"queued"),
+                crate::pty::input_guard::InputOrigin::UserAttach,
+            )
             .unwrap();
     }
     server.interactive_input_deadlines.clear();
