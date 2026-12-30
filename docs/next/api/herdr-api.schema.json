@@ -2164,6 +2164,13 @@
           ],
           "type": "object"
         },
+        "InputGuardDetachReason": {
+          "enum": [
+            "session_teardown",
+            "process_exit"
+          ],
+          "type": "string"
+        },
         "IntegrationInstallParams": {
           "properties": {
             "target": {
@@ -2608,6 +2615,143 @@
           },
           "required": [
             "direction"
+          ],
+          "type": "object"
+        },
+        "PaneInputGuardAcquireParams": {
+          "additionalProperties": false,
+          "properties": {
+            "guard_id": {
+              "type": "string"
+            },
+            "owner_pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "question_id": {
+              "type": "string"
+            },
+            "question_token": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scope_key": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "scope_key",
+            "question_id",
+            "guard_id",
+            "owner_pid"
+          ],
+          "type": "object"
+        },
+        "PaneInputGuardClearParams": {
+          "additionalProperties": false,
+          "description": "Operator-only guard clear. This is deliberately separate from the five\npackage-facing guard methods and never accepts a `force` release flag.",
+          "properties": {
+            "audit_reason": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "audit_reason"
+          ],
+          "type": "object"
+        },
+        "PaneInputGuardDetachParams": {
+          "additionalProperties": false,
+          "properties": {
+            "guard_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "owner_pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/schemas/request/$defs/InputGuardDetachReason"
+            }
+          },
+          "required": [
+            "pane_id",
+            "reason"
+          ],
+          "type": "object"
+        },
+        "PaneInputGuardReleaseParams": {
+          "additionalProperties": false,
+          "properties": {
+            "guard_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "owner_pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "question_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "question_token": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reconcile_stale": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "pane_id",
+            "owner_pid"
+          ],
+          "type": "object"
+        },
+        "PaneInputGuardStatusParams": {
+          "additionalProperties": false,
+          "properties": {
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id"
           ],
           "type": "object"
         },
@@ -6062,6 +6206,102 @@
         {
           "properties": {
             "method": {
+              "const": "pane.input_guard.status",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneInputGuardStatusParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.input_guard.acquire",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneInputGuardAcquireParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.input_guard.adopt",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneInputGuardAcquireParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.input_guard.release",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneInputGuardReleaseParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.input_guard.detach",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneInputGuardDetachParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.input_guard.clear",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneInputGuardClearParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.read",
               "type": "string"
             },
@@ -7684,6 +7924,64 @@
             "layout_updated"
           ],
           "type": "string"
+        },
+        "InputGuardState": {
+          "enum": [
+            "active",
+            "suspended_dead_owner",
+            "released"
+          ],
+          "type": "string"
+        },
+        "InputGuardSummary": {
+          "properties": {
+            "active_question_count": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "active_questions": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "epoch": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "guard_id": {
+              "type": "string"
+            },
+            "owner_pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "owner_start_time": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "scope_key": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/InputGuardState"
+            }
+          },
+          "required": [
+            "guard_id",
+            "epoch",
+            "scope_key",
+            "active_questions",
+            "active_question_count",
+            "state",
+            "owner_pid",
+            "owner_start_time"
+          ],
+          "type": "object"
         },
         "InstalledPluginInfo": {
           "properties": {
@@ -10706,6 +11004,152 @@
                 "type",
                 "active",
                 "projection_revision"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "guard": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/InputGuardSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outbox_queued_count": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "state_version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "structured_consumer": {
+                  "type": "boolean"
+                },
+                "supported": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "input_guard_status",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "supported",
+                "state_version",
+                "outbox_queued_count",
+                "structured_consumer"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "adopted": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "already_released": {
+                  "type": "boolean"
+                },
+                "barrier_confirmed": {
+                  "type": "boolean"
+                },
+                "epoch": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "guard_id": {
+                  "type": "string"
+                },
+                "question_token": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "$ref": "#/schemas/success_response/$defs/InputGuardState"
+                },
+                "type": {
+                  "const": "input_guard_acquired",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "guard_id",
+                "epoch",
+                "state",
+                "already_released",
+                "barrier_confirmed"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "already_released": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "guard_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "guard_still_active": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "released": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "$ref": "#/schemas/success_response/$defs/InputGuardState"
+                },
+                "type": {
+                  "const": "input_guard_released",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "released",
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "closed_gate": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "$ref": "#/schemas/success_response/$defs/InputGuardState"
+                },
+                "type": {
+                  "const": "input_guard_detached",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "state",
+                "closed_gate"
               ],
               "type": "object"
             },

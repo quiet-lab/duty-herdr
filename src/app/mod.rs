@@ -10,7 +10,7 @@ mod agent_suspend_tests;
 pub(crate) mod agent_view;
 mod agents;
 pub(crate) use agents::{AGENT_START_SETTLE_DELAY, MAX_AGENT_START_TIMEOUT};
-mod api;
+pub(crate) mod api;
 #[cfg(test)]
 pub(crate) use api::test_support::exiting_test_command;
 mod api_helpers;
@@ -110,6 +110,7 @@ pub struct App {
     pub(crate) event_rx: mpsc::Receiver<AppEvent>,
     pub(crate) api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
     pub(crate) event_hub: crate::api::EventHub,
+    pub(crate) input_guard_hub: Arc<crate::input_guard::InputGuardHub>,
     pub(crate) last_focus: Option<(usize, crate::layout::PaneId)>,
     pub(crate) policy: AppPolicy,
     pub(crate) config_diagnostic_deadline: Option<Instant>,
@@ -415,6 +416,7 @@ impl App {
         let (event_tx, event_rx) = mpsc::channel::<AppEvent>(APP_EVENT_CHANNEL_CAPACITY);
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::new(crate::render_signal::RenderSignal::new());
+        let input_guard_hub = crate::input_guard::InputGuardHub::from_session_data_dir();
 
         // Try to restore previous session
         let mut restored_terminals = std::collections::HashMap::new();
@@ -700,6 +702,7 @@ impl App {
             last_presentation_at: None,
             api_rx,
             event_hub,
+            input_guard_hub,
             last_focus,
             policy,
             render_notify,
@@ -719,6 +722,9 @@ impl App {
         app.sync_agent_metadata_deadline();
         app.refresh_restored_workspace_git_metadata();
         app.sync_screen_cursor_rules();
+        app.register_all_input_guard_runtimes();
+        #[cfg(not(test))]
+        app.input_guard_hub.spawn_sweep();
         Ok(app)
     }
 
@@ -784,6 +790,7 @@ impl App {
         app.state.assign_missing_child_workspace_tokens();
         app.refresh_restored_workspace_git_metadata();
         app.sync_screen_cursor_rules();
+        app.register_all_input_guard_runtimes();
         Ok(app)
     }
 

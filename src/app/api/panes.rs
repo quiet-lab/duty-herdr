@@ -125,6 +125,7 @@ impl App {
         }
         self.terminal_runtimes
             .insert(new_pane.terminal.id.clone(), new_pane.runtime);
+        self.register_input_guard_runtime(ws_idx, new_pane.pane_id, &new_pane.terminal.id);
         self.state
             .remove_alias_shadowed_by_new_pane(new_pane.pane_id);
         self.state

@@ -7,7 +7,7 @@ mod integrations;
 mod layouts;
 mod panes;
 pub(crate) mod plugins;
-pub(super) mod responses;
+pub(crate) mod responses;
 mod session;
 mod tabs;
 mod workspaces;
@@ -711,6 +711,7 @@ impl App {
         };
 
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.register_input_guard_runtime(ws_idx, pane_id, &terminal_id);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.clear_agent_runtime_identity_after_respawn();
         }

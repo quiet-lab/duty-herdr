@@ -23,6 +23,7 @@ use crate::ipc::{
 };
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
+mod input_guard;
 #[cfg(test)]
 mod subscription_socket_tests;
 
@@ -62,9 +63,16 @@ impl ServerHandle {
 pub(crate) fn start_server_with_stop_control(
     api_tx: ApiRequestSender,
     event_hub: EventHub,
+    input_guard_hub: Arc<crate::input_guard::InputGuardHub>,
     server_stop: ServerStop,
 ) -> std::io::Result<ServerHandle> {
-    start_server_inner(api_tx, event_hub, default_capabilities(), Some(server_stop))
+    start_server_inner(
+        api_tx,
+        event_hub,
+        input_guard_hub,
+        default_capabilities(),
+        Some(server_stop),
+    )
 }
 
 fn default_capabilities() -> Option<ServerCapabilities> {
@@ -81,6 +89,7 @@ fn default_capabilities() -> Option<ServerCapabilities> {
 fn start_server_inner(
     api_tx: ApiRequestSender,
     event_hub: EventHub,
+    input_guard_hub: Arc<crate::input_guard::InputGuardHub>,
     mut capabilities: Option<ServerCapabilities>,
     server_stop: Option<ServerStop>,
 ) -> std::io::Result<ServerHandle> {
@@ -127,6 +136,7 @@ fn start_server_inner(
             |stream| {
                 let api_tx = api_tx.clone();
                 let event_hub = event_hub.clone();
+                let input_guard_hub = input_guard_hub.clone();
                 let capabilities = capabilities.clone();
                 let server_stop = server_stop.clone();
                 let connection_running = Arc::clone(&listener_running);
@@ -137,6 +147,7 @@ fn start_server_inner(
                         stream,
                         &api_tx,
                         &event_hub,
+                        &input_guard_hub,
                         &connection_running,
                         capabilities,
                         server_stop.as_ref(),
@@ -313,10 +324,12 @@ fn handle_connection(
     running: &Arc<AtomicBool>,
     capabilities: Option<ServerCapabilities>,
 ) -> std::io::Result<()> {
+    let input_guard_hub = crate::input_guard::InputGuardHub::ephemeral();
     handle_connection_with_stop(
         stream,
         api_tx,
         event_hub,
+        &input_guard_hub,
         running,
         capabilities,
         None,
@@ -329,6 +342,7 @@ fn handle_connection_with_stop(
     mut stream: LocalStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
+    input_guard_hub: &Arc<crate::input_guard::InputGuardHub>,
     running: &Arc<AtomicBool>,
     capabilities: Option<ServerCapabilities>,
     server_stop: Option<&ServerStop>,
@@ -382,6 +396,36 @@ fn handle_connection_with_stop(
     crate::logging::api_request_started(&request_id, method, changes_ui);
 
     match request.method {
+        Method::PaneInputGuardStatus(params) => {
+            let response = input_guard::status(input_guard_hub, request_id, params.pane_id);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
+        Method::PaneInputGuardAcquire(params) => {
+            let peer_pid = crate::platform::local_stream_peer_pid(&stream);
+            let response =
+                input_guard::acquire(input_guard_hub, request_id, params, peer_pid, false);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
+        Method::PaneInputGuardAdopt(params) => {
+            let peer_pid = crate::platform::local_stream_peer_pid(&stream);
+            let response =
+                input_guard::acquire(input_guard_hub, request_id, params, peer_pid, true);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
+        Method::PaneInputGuardRelease(params) => {
+            let peer_pid = crate::platform::local_stream_peer_pid(&stream);
+            let response = input_guard::release(input_guard_hub, request_id, params, peer_pid);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
+        Method::PaneInputGuardDetach(params) => {
+            let peer_pid = crate::platform::local_stream_peer_pid(&stream);
+            let response = input_guard::detach(input_guard_hub, request_id, params, peer_pid);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
+        Method::PaneInputGuardClear(params) => {
+            let response = input_guard::clear(input_guard_hub, request_id, params);
+            write_text_line_allow_disconnect(&mut stream, &response)
+        }
         #[cfg(unix)]
         Method::ServerSshAgentRegister(params) => {
             let lease = ssh_agents
@@ -1101,6 +1145,7 @@ mod tests {
                 server,
                 &tx,
                 &EventHub::default(),
+                &crate::input_guard::InputGuardHub::ephemeral(),
                 &Arc::new(AtomicBool::new(true)),
                 None,
                 None,
@@ -1204,7 +1249,13 @@ mod tests {
         let (api_tx, _api_rx) = mpsc::unbounded_channel();
 
         crate::thread_spawn::test_hook::fail_next_spawns(1);
-        let result = start_server_inner(api_tx, EventHub::default(), None, None);
+        let result = start_server_inner(
+            api_tx,
+            EventHub::default(),
+            crate::input_guard::InputGuardHub::ephemeral(),
+            None,
+            None,
+        );
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
 
         assert!(result.is_err());

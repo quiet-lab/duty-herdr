@@ -27,6 +27,7 @@ mod events;
 use ghostty_vt as ghostty;
 mod handoff_runtime;
 mod input;
+mod input_guard;
 mod integration;
 mod ipc;
 mod kitty_graphics;

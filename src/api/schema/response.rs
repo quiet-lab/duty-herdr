@@ -284,6 +284,38 @@ pub enum ResponseResult {
         active: bool,
         projection_revision: u64,
     },
+    InputGuardStatus {
+        supported: bool,
+        state_version: u64,
+        guard: Option<super::input_guard::InputGuardSummary>,
+        outbox_queued_count: u32,
+        structured_consumer: bool,
+    },
+    InputGuardAcquired {
+        guard_id: String,
+        epoch: u64,
+        state: super::input_guard::InputGuardState,
+        already_released: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adopted: Option<bool>,
+        barrier_confirmed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question_token: Option<String>,
+    },
+    InputGuardReleased {
+        released: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard_still_active: Option<bool>,
+        state: super::input_guard::InputGuardState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        already_released: Option<bool>,
+    },
+    InputGuardDetached {
+        state: super::input_guard::InputGuardState,
+        closed_gate: bool,
+    },
     Ok {},
 }
 

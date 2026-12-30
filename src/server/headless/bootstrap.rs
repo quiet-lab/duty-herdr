@@ -40,36 +40,38 @@ pub fn run_server() -> io::Result<()> {
     let event_hub = api::EventHub::default();
     let server_stop = crate::server::shutdown::ServerStop::default();
 
-    // Start the JSON API socket server.
-    let _api_server = match api::start_server_with_stop_control(
-        api_tx.clone(),
-        event_hub.clone(),
-        server_stop.clone(),
-    ) {
-        Ok(server) => server,
-        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-            eprintln!("error: herdr server is already running");
-            eprintln!("api socket: {}", api::socket_path().display());
-            std::process::exit(1);
-        }
-        Err(err) => return Err(err),
-    };
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(io::Error::other)?;
 
     let result = rt.block_on(async {
-        // Create the App (with AppState, event channels, etc.).
+        // Create the App (with AppState, event channels, etc.). Guard runtimes
+        // are re-armed here before the public RPC socket starts accepting.
         let mut app = app::App::try_new(
             &loaded_config.config,
             app::AppPolicy::PRODUCTION,
             config::config_diagnostic_summary(&loaded_config.diagnostics),
             api_rx,
-            event_hub,
+            event_hub.clone(),
         )?;
         seed_startup_workspace_if_empty(&mut app);
+
+        // Start the JSON API socket server only after guard rehydrate/re-arm.
+        let _api_server = match api::start_server_with_stop_control(
+            api_tx.clone(),
+            event_hub.clone(),
+            app.input_guard_hub.clone(),
+            server_stop.clone(),
+        ) {
+            Ok(server) => server,
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+                eprintln!("error: herdr server is already running");
+                eprintln!("api socket: {}", api::socket_path().display());
+                std::process::exit(1);
+            }
+            Err(err) => return Err(err),
+        };
 
         // Create the headless server.
         let mut server = match HeadlessServer::new(
@@ -181,6 +183,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         let api_server = api::start_server_with_stop_control(
             api_tx.clone(),
             event_hub.clone(),
+            app.input_guard_hub.clone(),
             server_stop.clone(),
         )?;
         let mut server = HeadlessServer::new(
