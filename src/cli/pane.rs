@@ -21,6 +21,9 @@ pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
         println!();
         return Ok(0);
     }
+    if name == "input-guard" {
+        return run_input_guard_command(&args[1..]);
+    }
     let Some(leaf) = bindings::LEAVES.iter().find(|leaf| leaf.name == name) else {
         if let Err(error) = command().no_binary_name(true).try_get_matches_from(args) {
             return super::print_clap_error(&error);
@@ -51,6 +54,88 @@ pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
             }
         }
     }
+}
+
+fn run_input_guard_command(args: &[String]) -> std::io::Result<i32> {
+    use crate::api::schema::{
+        PaneInputGuardClearParams, PaneInputGuardReleaseParams, PaneInputGuardStatusParams,
+    };
+    use clap::{Arg, ArgAction, Command};
+
+    let pane_arg = || Arg::new("pane_id").value_name("PANE_ID").required(true);
+    let json_arg = || Arg::new("json").long("json").action(ArgAction::SetTrue);
+    let command = Command::new("input-guard")
+        .about("Inspect or reconcile pane input guards")
+        .subcommand(
+            Command::new("status")
+                .about("Show the durable guard state of a pane")
+                .arg(pane_arg())
+                .arg(json_arg()),
+        )
+        .subcommand(
+            Command::new("release")
+                .about("Reconcile a question whose recorded owner is dead")
+                .after_help("This operator command never releases a live foreign owner; use 'herdr pane input-guard clear' for an audited emergency clear.")
+                .arg(pane_arg())
+                .arg(Arg::new("question_id").long("question-id").required(true))
+                .arg(Arg::new("reconcile_stale").long("reconcile-stale").action(ArgAction::SetTrue))
+                .arg(Arg::new("guard_id").long("guard-id"))
+                .arg(Arg::new("question_token").long("question-token"))
+                .arg(json_arg()),
+        )
+        .subcommand(
+            Command::new("clear")
+                .about("Forcibly clear a pane guard with an audit record")
+                .arg(pane_arg())
+                .arg(Arg::new("reason").long("reason").default_value("operator CLI clear"))
+                .arg(json_arg()),
+        );
+    let matches = match command.no_binary_name(true).try_get_matches_from(args) {
+        Ok(matches) => matches,
+        Err(error) => return super::print_clap_error(&error),
+    };
+    let method = match matches.subcommand() {
+        Some(("status", matches)) => Method::PaneInputGuardStatus(PaneInputGuardStatusParams {
+            pane_id: super::normalize_pane_id(
+                matches
+                    .get_one::<String>("pane_id")
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+            ),
+        }),
+        Some(("release", matches)) => Method::PaneInputGuardRelease(PaneInputGuardReleaseParams {
+            pane_id: super::normalize_pane_id(
+                matches
+                    .get_one::<String>("pane_id")
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+            ),
+            question_id: matches.get_one::<String>("question_id").cloned(),
+            guard_id: matches.get_one::<String>("guard_id").cloned(),
+            owner_pid: 0,
+            reconcile_stale: Some(true),
+            question_token: matches.get_one::<String>("question_token").cloned(),
+        }),
+        Some(("clear", matches)) => Method::PaneInputGuardClear(PaneInputGuardClearParams {
+            pane_id: super::normalize_pane_id(
+                matches
+                    .get_one::<String>("pane_id")
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+            ),
+            audit_reason: matches
+                .get_one::<String>("reason")
+                .cloned()
+                .unwrap_or_else(|| "operator CLI clear".into()),
+        }),
+        _ => return Ok(2),
+    };
+    let request = crate::api::schema::Request {
+        id: "cli:pane:input-guard".into(),
+        method,
+    };
+    let response = super::send_request(&request)?;
+    super::print_response(&response)
 }
 
 fn last_index(matches: &ArgMatches, names: &[&str]) -> Option<usize> {

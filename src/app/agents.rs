@@ -211,6 +211,9 @@ impl App {
         runtime
             .validate_input_submission(&bytes)
             .map_err(|err| AgentStartError::InputFailed(err.to_string()))?;
+        if self.input_guard_hub.recovery_blocked_pane(&params.pane_id) {
+            return Err(AgentStartError::RecoveryBlocked(params.pane_id));
+        }
 
         let now = Instant::now();
         let terminal = self
@@ -274,6 +277,10 @@ impl App {
             AgentStartError::InputFailed(message) => crate::api::schema::ErrorBody {
                 code: "agent_start_input_failed".into(),
                 message,
+            },
+            AgentStartError::RecoveryBlocked(target) => crate::api::schema::ErrorBody {
+                code: "input_guard_owner_alive".into(),
+                message: format!("pane {target} has a live input guard owner"),
             },
             AgentStartError::DuplicateName { name, candidates } => crate::api::schema::ErrorBody {
                 code: "agent_name_taken".into(),
@@ -446,6 +453,7 @@ pub(super) enum AgentStartError {
     TargetBusy(String),
     TargetUnavailable(String),
     InputFailed(String),
+    RecoveryBlocked(String),
     DuplicateName {
         name: String,
         candidates: Vec<crate::api::schema::AgentInfo>,

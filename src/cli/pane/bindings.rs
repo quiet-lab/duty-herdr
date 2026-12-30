@@ -753,6 +753,13 @@ pub(super) fn command() -> Command {
     Command::new("pane")
         .about("Control terminal panes")
         .subcommands(LEAVES.iter().map(Leaf::command))
+        .subcommand(
+            Command::new("input-guard")
+                .about("Inspect or reconcile pane input guards")
+                .subcommand(Command::new("status").about("Show guard state"))
+                .subcommand(Command::new("release").about("Reconcile a dead guard owner"))
+                .subcommand(Command::new("clear").about("Forcibly clear a guard with audit")),
+        )
 }
 
 #[cfg(test)]
