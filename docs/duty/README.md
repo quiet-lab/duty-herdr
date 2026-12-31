@@ -949,6 +949,29 @@ origin `SyntheticForce` с `audit_id` запроса: обходятся и за
 флага `--force` нет — команда всегда идёт как синтетический ввод и при
 закрытом гейте получает `input_guard_active`.
 
+Разбор флагов и escape через `--`. У `pane send-text`, `pane send-keys`,
+`pane run` и `agent prompt` операторские опции (`--force`; у `agent prompt`
+ещё `--queue`, `--delivery-id`, `--metadata`) распознаются в **любой**
+позиции argv, а `--` завершает разбор флагов: сам разделитель в панель не
+уходит, и все токены после него остаются текстом, клавишами или командой.
+Поэтому аргументы, которые сами выглядят как флаг Herdr, отправляются
+через `--`:
+
+```sh
+herdr pane run <PANE_ID> -- git push --force
+```
+
+Без `--` команда `herdr pane run <PANE_ID> git push --force` берёт
+завершающий `--force` как флаг Herdr: ввод уходит с обходом гейта и
+audit-записью, а в панель попадает `git push` уже без `--force`. Токен,
+содержащий `--force` внутри себя (например, `"git push --force"` в
+кавычках), флагом не считается и уходит в панель целиком. У `agent prompt`
+текст — один позиционный слот, поэтому лишний токен после `--` отклоняется
+ошибкой использования вида ``unexpected argument after `--`: <токен>``, а не
+становится флагом. Сам `--` гейт не обходит: он только защищает токены от
+разбора как флагов. У остальных команд разбор argv не менялся; `--force`
+есть только у этих четырёх команд (`pane run-command` его не имеет).
+
 Аудит: `clear` пишет `warn!` с `pane_id` и причиной (`operator forcibly
 cleared input guard`); `--force` — `warn!` с `audit_id` (`forcing pane
 input past the input guard`, `forcing raw agent prompt past input guard

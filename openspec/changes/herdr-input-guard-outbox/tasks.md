@@ -67,7 +67,7 @@
 ## 7. Совместимость и проверки
 
 - [x] 7.1 Выполнить `cargo fmt`, `cargo check` и профильные тесты затронутых модулей; `git diff --check` чист.
-- [ ] 7.2 Проверить, что старый CLI 0.9.5 работает против нового сервера, а новый клиент против старого сервера получает `invalid_request` на read-only probe и не отправляет `queue: true`.
+- [x] 7.2 Проверить, что старый CLI 0.9.5 работает против нового сервера, а новый клиент против старого сервера получает `invalid_request` на read-only probe и не отправляет `queue: true`. (матрица 4/4 в `rollout-live2`: C1 — новый пакет + старый Herdr 0.9.5, `invalid_request` → `LegacyHandle`; C2 — новый Herdr + старый пакет v10, 0 исходящих guard-RPC, `structured_consumer: false`; C3 — v10 → v11 + `/reload`; C4 — новый сервер + старый CLI, обычные команды работают, на защищённой панели `input_guard_active`)
 - [x] 7.3 Выполнить `openspec validate herdr-input-guard-outbox --strict` (0 ошибок, 0 предупреждений) и проверить archive на временной копии `openspec/`.
 - [x] 7.4 Обновить документацию операторских команд guard и outbox в `docs/` и сверить коды ошибок с фактическими ответами.
 
@@ -76,4 +76,4 @@
 - [x] 8.1 Поднять версию Pi integration 10 → 11 в двух местах (маркер в ассете и `PI_INTEGRATION_VERSION`) и обновить тесты версий; код ведёт исполнитель ветки `herdr-integration-v11`.
 - [x] 8.2 Реализовать TUI-only pump с выделенным RPC-клиентом, `prompt_consumer_register`, `schedulePump`, `safeIsIdle`, подпиской на `herdr:ask_user_protection_ready` один раз на фабрику, дедупом D4, orphan-watchdog и persisted-ack worker по JSONL на диске.
 - [x] 8.3 Прогнать тесты integration v11: probe старого Herdr, режимы `rpc`/`print`/`json`, `pi.sendMessage` возвращает `void`, потерянная доставка и `prompt_nack { send_unobserved }`, steer-гонка, `message_end` без I/O.
-- [ ] 8.4 Выполнить живые PTY-приёмки и кросс-версионную матрицу (новый/старый Herdr, v10/v11 integration) по §12.5 `final.md`.
+- [x] 8.4 Выполнить живые PTY-приёмки и кросс-версионную матрицу (новый/старый Herdr, v10/v11 integration) по §12.5 `final.md`. (п. 1–10 §12.5 и матрица 4/4 пройдены на итоговых артефактах — Herdr `e660bbff`, пакет `85713ed`, duty `13bb4bc`; отчёт `rollout-live2`)
