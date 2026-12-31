@@ -69,11 +69,11 @@
 - [x] 7.1 Выполнить `cargo fmt`, `cargo check` и профильные тесты затронутых модулей; `git diff --check` чист.
 - [ ] 7.2 Проверить, что старый CLI 0.9.5 работает против нового сервера, а новый клиент против старого сервера получает `invalid_request` на read-only probe и не отправляет `queue: true`.
 - [x] 7.3 Выполнить `openspec validate herdr-input-guard-outbox --strict` (0 ошибок, 0 предупреждений) и проверить archive на временной копии `openspec/`.
-- [ ] 7.4 Обновить документацию операторских команд guard и outbox в `docs/` и сверить коды ошибок с фактическими ответами.
+- [x] 7.4 Обновить документацию операторских команд guard и outbox в `docs/` и сверить коды ошибок с фактическими ответами.
 
 ## 8. Интеграция Pi v11 и живые приёмки
 
-- [ ] 8.1 Поднять версию Pi integration 10 → 11 в двух местах (маркер в ассете и `PI_INTEGRATION_VERSION`) и обновить тесты версий; код ведёт исполнитель ветки `herdr-integration-v11`.
-- [ ] 8.2 Реализовать TUI-only pump с выделенным RPC-клиентом, `prompt_consumer_register`, `schedulePump`, `safeIsIdle`, подпиской на `herdr:ask_user_protection_ready` один раз на фабрику, дедупом D4, orphan-watchdog и persisted-ack worker по JSONL на диске.
-- [ ] 8.3 Прогнать тесты integration v11: probe старого Herdr, режимы `rpc`/`print`/`json`, `pi.sendMessage` возвращает `void`, потерянная доставка и `prompt_nack { send_unobserved }`, steer-гонка, `message_end` без I/O.
+- [x] 8.1 Поднять версию Pi integration 10 → 11 в двух местах (маркер в ассете и `PI_INTEGRATION_VERSION`) и обновить тесты версий; код ведёт исполнитель ветки `herdr-integration-v11`.
+- [x] 8.2 Реализовать TUI-only pump с выделенным RPC-клиентом, `prompt_consumer_register`, `schedulePump`, `safeIsIdle`, подпиской на `herdr:ask_user_protection_ready` один раз на фабрику, дедупом D4, orphan-watchdog и persisted-ack worker по JSONL на диске.
+- [x] 8.3 Прогнать тесты integration v11: probe старого Herdr, режимы `rpc`/`print`/`json`, `pi.sendMessage` возвращает `void`, потерянная доставка и `prompt_nack { send_unobserved }`, steer-гонка, `message_end` без I/O.
 - [ ] 8.4 Выполнить живые PTY-приёмки и кросс-версионную матрицу (новый/старый Herdr, v10/v11 integration) по §12.5 `final.md`.
