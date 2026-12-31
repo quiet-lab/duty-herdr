@@ -173,10 +173,7 @@ mod windows {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    GuardRejectedBeforeEnqueue,
-                ));
+                return Err(crate::pty::input_guard::guard_rejected_before_enqueue_error());
             }
             let gate_epoch = inner.write_epoch;
             let (reply_tx, reply_rx) = std_mpsc::channel();

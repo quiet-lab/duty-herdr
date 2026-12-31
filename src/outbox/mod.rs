@@ -272,8 +272,7 @@ fn reset_items_locked(inner: &mut OutboxStateInner, queue_seqs: Vec<u64>) -> io:
         transitions.push((queue_seq, original, replacement));
     }
 
-    let mut written = 0;
-    for (_, _, replacement) in &transitions {
+    for (written, (_, _, replacement)) in transitions.iter().enumerate() {
         if let Err(error) = write_item(&inner.directory, replacement) {
             for (_, original, _) in transitions.iter().take(written) {
                 if let Err(rollback_error) = write_item(&inner.directory, original) {
@@ -282,7 +281,6 @@ fn reset_items_locked(inner: &mut OutboxStateInner, queue_seqs: Vec<u64>) -> io:
             }
             return Err(error);
         }
-        written += 1;
     }
     let changed = transitions.len();
     for (queue_seq, _, replacement) in transitions {

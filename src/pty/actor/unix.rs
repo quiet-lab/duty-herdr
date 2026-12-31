@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 use crate::pty::{
     fd,
     input_guard::{
-        guard_cancelled_inflight_error, synthetic_blocked_now, GuardRejectedBeforeEnqueue,
+        guard_cancelled_inflight_error, guard_rejected_before_enqueue_error, synthetic_blocked_now,
         InputEnqueueError, InputGuardBarrier, InputGuardBarriers, InputOrigin, SyntheticInputGate,
     },
 };
@@ -291,10 +291,7 @@ impl PtyIoActorHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                GuardRejectedBeforeEnqueue,
-            ));
+            return Err(guard_rejected_before_enqueue_error());
         }
         let gate_epoch = inner.write_epoch;
         let (reply_tx, reply_rx) = std_mpsc::channel();

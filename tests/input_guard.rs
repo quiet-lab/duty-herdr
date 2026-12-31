@@ -1,7 +1,12 @@
 #![cfg(unix)]
 
+// Общий harness и support подключаются целиком, а используют их здесь лишь
+// несколько хелперов: неиспользуемые элементы дают `dead_code` только в этих
+// двух целях (`--test cli` собирает harness полностью и остаётся чистым).
+#[allow(dead_code)]
 #[path = "cli/harness.rs"]
 mod harness;
+#[allow(dead_code)]
 mod support;
 
 use harness::*;

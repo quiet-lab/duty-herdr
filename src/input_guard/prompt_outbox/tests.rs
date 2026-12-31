@@ -1073,7 +1073,7 @@ fn large_item_bodies_stay_out_of_guard_index_and_enforce_byte_limit() {
     let outbox = fixture.hub.outbox_state_optional("p_1", record.as_ref());
     assert_eq!(outbox.lock().items.len(), 50);
     assert!(
-        std::fs::read_dir(&inner_path(&fixture, 1).parent().unwrap())
+        std::fs::read_dir(inner_path(&fixture, 1).parent().unwrap())
             .unwrap()
             .count()
             >= 50

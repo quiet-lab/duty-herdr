@@ -171,9 +171,15 @@ pub enum InputEnqueueError {
 
 impl std::fmt::Display for InputEnqueueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Отброшенные байты печатаются в сообщении: коды ошибок и контракт RPC
+        // строятся из фиксированных строк в `app::api`, а не из `Display`.
         match self {
-            Self::Full(_) => f.write_str("pty input queue is full"),
-            Self::Closed(_) => f.write_str("pty actor closed"),
+            Self::Full(bytes) => {
+                write!(f, "pty input queue is full ({} bytes dropped)", bytes.len())
+            }
+            Self::Closed(bytes) => {
+                write!(f, "pty actor closed ({} bytes dropped)", bytes.len())
+            }
             Self::GuardRejectedBeforeEnqueue => GuardRejectedBeforeEnqueue.fmt(f),
         }
     }
@@ -230,6 +236,9 @@ impl InputGuardBarriers {
         }
     }
 
+    // Заглушка используется только тестовыми каналами (`#[cfg(test)]`),
+    // поэтому в обычной сборке она выглядит неиспользуемой.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn noop() -> Self {
         Self {
             control_tx: None,
@@ -311,6 +320,8 @@ impl InputGuardBarriers {
         receiver
     }
 
+    // Подтверждение барьера писателя нужно только на Windows и в тестах.
+    #[cfg_attr(all(unix, not(test)), allow(dead_code))]
     pub fn writer_barrier_confirmed(&self, timeout: Duration) -> bool {
         let receiver = self
             .writer_rx
