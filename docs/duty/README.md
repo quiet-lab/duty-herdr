@@ -65,6 +65,12 @@ upstream'ной, признак форка —
   протокола kitty (`ctrl+alt+r` на Ctrl+Alt+к), раздел «Команда по клавише».
 - Фокус на панель ввода агента: выбор workspace в Spaces и агента
   в Agents фокусирует панель ввода из токена `input_pane` панели агента.
+- Input guard для TUI-диалогов: синтетический ввод в панель с открытым
+  вопросом агента удерживается (`input_guard_active`), операторские
+  команды `herdr pane input-guard status|release|clear` и обход `--force`
+  (раздел «Input guard: удержание синтетического ввода»).
+- Durable prompt outbox: `herdr agent prompt --queue --delivery-id` и RPC
+  `agent.prompt_*` с доставкой без потерь (раздел «Durable prompt outbox»).
 - Live-handoff переносит режим 2048 (отчёты размера в полосе): программа,
   которая узнаёт размер только из этих отчётов (nvim 0.12), после подмены
   сервера получает новый размер панели и перерисовку, без устаревших строк
@@ -871,6 +877,230 @@ herdr pane run-command <PANE_ID> '<команда>'
 новый и не входит в методы клиента TUI: формы существующих методов,
 `PROTOCOL_VERSION` и generation 1 не меняются. Старый сервер отвечает
 ошибкой о неизвестном методе.
+
+## Input guard: удержание синтетического ввода
+
+Пока агент показывает в панели TUI-диалог (вопрос с вариантами, запрос
+разрешения), пакет агента держит на панели guard: `pane.input_guard.acquire`
+с `scope_key`, `question_id`, `guard_id`, `owner_pid` и необязательным
+`question_token`. Гейт панели закрывается, и синтетический ввод
+(`pane send-text`, `pane send-keys`, `pane run`, `agent prompt`,
+`agent send-keys`) отклоняется до постановки в очередь PTY с кодом
+`input_guard_active`; уже принятая отправка отменяется с
+`input_guard_cancelled_inflight`. Ввод пользователя (`UserAttach`),
+внутренний ввод актора и принудительный синтетический ввод гейт не
+держат. Состояние guard и вопросов — durable: `guards.json` в
+`<каталог данных сессии>/input-guard-state-v1/`, запись атомарная
+(временный файл, `fsync`, замена).
+
+Состояния guard: `active`, `suspended_dead_owner` (записанный владелец
+мёртв), `released`. Владелец жив, только если совпадают и pid, и токен
+старта процесса ОС: переиспользование pid и zombie считаются смертью.
+Фоновый поток раз в 2 с и все пути чтения (`status`, `prompt_next`,
+`prompt_ack`, `prompt_wait`) переводят `active` с мёртвым владельцем в
+`suspended_dead_owner`, гейт при этом остаётся закрытым. TTL у вопросов
+нет: вопрос держится, пока его не снимет владелец или оператор. Снятые
+вопросы остаются tombstone'ами (не больше 2000 на панель, старые
+вытесняются), поэтому опоздавший `acquire` того же `question_id` получает
+`already_released: true` и гейт не закрывает.
+
+Операторские команды:
+
+```sh
+herdr pane input-guard status <PANE_ID> [--json]
+herdr pane input-guard release <PANE_ID> --question-id <id> \
+  [--reconcile-stale] [--guard-id <id>] [--question-token <token>] [--json]
+herdr pane input-guard clear <PANE_ID> [--reason <текст>] [--json]
+```
+
+- `status` — чтение состояния (RPC `pane.input_guard.status`, параметр
+  `pane_id`); guard не меняет, но может перевести guard с мёртвым
+  владельцем в `suspended_dead_owner`. Ответ `input_guard_status`: `supported`, `state_version`,
+  `guard` (`guard_id`, `epoch`, `scope_key`, `active_questions`,
+  `active_question_count`, `state`, `owner_pid`, `owner_start_time`; `null`,
+  если guard снят), `outbox_queued_count`, `structured_consumer`.
+- `release` — примирение вопроса, чей записанный владелец мёртв (RPC
+  `pane.input_guard.release` с `owner_pid: 0`). Живого чужого владельца
+  команда **не снимает никогда**: при живом владельце ответ
+  `input_guard_owner_alive`, для аварийного снятия есть `clear`. Флаг
+  `--reconcile-stale` принимается, но CLI всегда отправляет
+  `reconcile_stale: true` — результат от флага не зависит. Несовпадение
+  `--guard-id` или `--question-token` (более новое поколение `acquire`)
+  — `input_guard_stale`.
+- `clear` — аварийная очистка с audit-записью (RPC
+  `pane.input_guard.clear` с `pane_id` и `audit_reason`); `--reason` по
+  умолчанию `operator CLI clear`, пустая причина — `invalid_request`.
+  Снимает все активные вопросы панели с tombstone'ами, ответ —
+  `input_guard_released` (`released`, `guard_still_active`, `state`,
+  `guard_id`, `already_released`).
+
+Все три команды печатают ответ сервера одной строкой JSON (ошибка — в
+stderr с кодом выхода 1); `--json` принимается, формат вывода от него не
+меняется. `clear` и операторский `release` требуют, чтобы вызывающий
+процесс **не** принадлежал процесс-дереву целевой панели, иначе
+`input_guard_forbidden`; на платформах без peer-pid граница доверия —
+локальный сокет. `clear` — публичный RPC, безопасность обеспечивается
+этой проверкой вызывающего, а не закрытостью метода.
+
+Обход гейта оператором — флаг `--force` у `pane send-text`, `pane send-keys`,
+`pane run` (`pane.send_input`) и `agent prompt`. Флаг переводит ввод в
+origin `SyntheticForce` с `audit_id` запроса: обходятся и закрытый гейт, и
+ранняя проверка `agent_blocked` у `agent prompt`. У `agent send-keys`
+флага `--force` нет — команда всегда идёт как синтетический ввод и при
+закрытом гейте получает `input_guard_active`.
+
+Аудит: `clear` пишет `warn!` с `pane_id` и причиной (`operator forcibly
+cleared input guard`); `--force` — `warn!` с `audit_id` (`forcing pane
+input past the input guard`, `forcing raw agent prompt past input guard
+and blocked state`) и `forced synthetic PTY input accepted` на стороне PTY.
+
+Коды отказа (сверены с ответами сервера; `ErrorBody` — только `code` и
+`message`, `PROTOCOL_VERSION` остаётся `22`):
+
+| Код | Причина |
+|---|---|
+| `input_guard_active` | синтетический ввод отклонён до постановки в очередь: гейт панели закрыт |
+| `input_guard_cancelled_inflight` | отправка принята, но отменена закрытием гейта |
+| `input_guard_owner_alive` | guard принадлежит живому процессу (другой терминал, другой процесс панели, живой чужой владелец при операторском `release`) |
+| `input_guard_conflict` | живой guard защищает другой `scope_key` |
+| `input_guard_stale` | `guard_id` не совпадает с активным; `question_token` устарел; активного guard нет; записанный владелец мёртв, а `reconcile_stale` не передан |
+| `input_guard_forbidden` | `clear` или операторский `release` вызваны из защищённой панели |
+| `input_guard_owner_mismatch` | pid пира сокета не совпадает с `owner_pid` |
+| `input_guard_owner_not_pane_process` | `owner_pid` не входит в процесс-группу целевой панели |
+| `input_guard_dead_owner` | `owner_pid` — не живой процесс без читаемого токена старта |
+| `input_guard_capability_unavailable` | у панели нет зарегистрированного guard-рантайма |
+| `input_guard_persistence_error` | не удалось закоммитить состояние guard |
+| `invalid_request` | проверка на проводе: неизвестное поле (в том числе `force` в `pane.input_guard.release` — гейт не открывает), `question_id: null` при живом владельце или без `reconcile_stale`, пустые `scope_key`/`question_id`/`audit_reason`, недопустимые идентификаторы |
+| `agent_blocked` | `agent prompt` без `--force` при состоянии `blocked` |
+| `pty_input_queue_full`, `pane_send_failed`, `agent_prompt_failed`, `agent_prompt_lost`, `timeout`, `empty_agent_prompt` | прочие отказы пути ввода, не связанные с guard |
+
+Повреждённый `guards.json` читается как пустой store с `warn!` (fail-open:
+guard не держит ввод, пока владелец не восстановит его). Подтверждение
+барьера записи (`barrier_confirmed`) на Unix всегда `true`, на остальных
+платформах — по ответу писателя с таймаутом 150 мс; Windows-часть
+проверена только `cargo check`, runtime не прогонялся.
+
+## Durable prompt outbox
+
+Очередь промптов панели с доставкой без потерь: промпт ставится в
+очередь на диск и доставляется структурному потребителю (TUI-сессия
+агента) ровно один раз на `delivery_id`. Тела записей лежат в
+`input-guard-state-v1/outbox/<pane_id>/<queue_seq>-<первые 16 знаков
+body_hash>.json`, `guards.json` хранит только компактный индекс
+(следующий номер, регистрацию потребителя, квитанции `persisted`) —
+тела в него не попадают.
+
+Постановка в очередь:
+
+```sh
+herdr agent prompt <target> <text> --queue --delivery-id <id> \
+  [--metadata k=v]...
+```
+
+`--queue` требует `--delivery-id` (проверяет CLI). RPC — `agent.prompt` с
+`queue: true`, `delivery_id`, необязательными `metadata` (карта строк) и
+`body_hash` (если передан, должен совпадать с SHA-256 текста, иначе
+`invalid_request`). Ответ — `agent_prompted` с `queue_status`,
+`delivery_id`, `queue_seq`, `state_version` (поле `agent` в ответе
+отсутствует). Постановка
+идёт независимо от guard: очередь принимает промпт и при закрытом гейте.
+Идемпотентность — по `delivery_id` и серверному `body_hash`: тот же
+`delivery_id` с тем же телом возвращает существующую запись (тот же
+`queue_seq` и статус, `persisted` — из квитанции), другое тело —
+`delivery_conflict`.
+
+Параметры проверки и лимиты: `delivery_id` — 1…256 символов; текст — от
+1 байта до 1 МиБ; не больше 1000 записей на панель и не больше 32 МиБ
+суммарного текста, иначе `prompt_outbox_full` (файл записи не создаётся).
+
+Методы потребителя (RPC, только чтение или работа с очередью):
+
+| Метод | Параметры | Ответ |
+|---|---|---|
+| `agent.prompt_status` | `pane_id?`, `delivery_id?` | `prompt_status`: `supported`, `state_version`, `structured_consumer`, `counts` (`queued`, `inflight`, `in_memory`), `entry` (`delivery_id`, `status`, `queue_seq`, `attempts`, `body_hash`, `session_id?`, `session_file?`, `entry_id?`) |
+| `agent.prompt_consumer_register` | `pane_id`, `consumer_id`, `pid`, `session_id`, `session_file?`, `previous_session_file?` | `prompt_consumer_registered`: `ok`, `state_version` |
+| `agent.prompt_next` | `pane_id`, `consumer_id`, `session_id` | `prompt_next`: `state_version`, `item` \| `null`, `reason` |
+| `agent.prompt_ack` | `pane_id`, `delivery_id`, `body_hash`, `persisted` (по умолчанию `true`), `session_id`, `session_file?`, `entry_id`, `consumer_id?`, `lease_generation?` | `prompt_acked`: `ok`, `status`, `already_acknowledged?`, `state_version` |
+| `agent.prompt_nack` | `pane_id`, `delivery_id`, `consumer_id`, `reason`, `release_reservation` | `prompt_nacked`: `ok`, `ignored?`, `state_version` |
+| `agent.prompt_wait` | `pane_id`, `after_version`, `timeout_ms` | `prompt_wait_result`: `changed`, `guard_active`, `state_version` |
+
+`agent.prompt_status` без `pane_id` — read-only probe возможности:
+`supported: true`, `state_version: 0`, `structured_consumer: false`,
+нулевые `counts`, `entry: null`. Старый Herdr отвечает на новые методы
+`invalid_request` — по нему интеграция агента (Pi v11) определяет
+отсутствие outbox и не запускает pump.
+
+Состояния доставки: `queued` → `inflight` (выдан `prompt_next`) →
+`in_memory` (`prompt_ack` с `persisted: false`) → `persisted`
+(`prompt_ack` с `persisted: true`: файл записи удаляется, в `guards.json`
+остаётся квитанция; `persisted` необратим, поздний `in_memory`-ack
+возвращает `persisted`).
+
+- Выдача — FIFO по `queue_seq`: берётся минимальный `queue_seq` в
+  статусе `queued` с `eligible_after_ms <= now`. Выдача поднимает
+  `lease_generation` и `attempts`, ставит `reservation_expires_at = now +
+  20 с` и записывает `consumer_id`, `session_id`, `session_file`.
+  Элемент `item` содержит `delivery_id`, `text`, `body_hash`,
+  `queue_seq`, `lease_generation`, `previous_session_files`,
+  `known_session_files`.
+- `item: null` с `reason` (это не ошибка): `consumer_stale` (нет живого
+  зарегистрированного потребителя, чужой `consumer_id`/`session_id`,
+  панель без рантайма), `input_guard_active` (гейт панели закрыт),
+  `inflight_busy` (у другого элемента живая бронь), `empty` (нет
+  доступных записей).
+- `in_memory` не блокирует FIFO. Сброс `in_memory → queued` происходит
+  только при смене `consumer_id` или `session_id` в
+  `agent.prompt_consumer_register`; повторная регистрация с теми же
+  значениями ничего не сбрасывает. `known_session_files` и
+  `previous_session_files` хранят не больше 16 последних путей.
+- `prompt_ack` без `persisted` требует текущей выдачи (живой потребитель,
+  совпадение `session_id`, элемент выдан этому потребителю, статус
+  `inflight`/`in_memory`, совпадение необязательных `consumer_id` и
+  `lease_generation`), иначе `consumer_stale`; повтор с тем же
+  `entry_id` — `already_acknowledged: true`. `prompt_ack` с `persisted`
+  не зависит от текущей выдачи и требует непустые `entry_id`,
+  `session_id` и известный `session_file` (иначе `invalid_request`).
+  Неизвестный `delivery_id` — `delivery_not_found`, чужой `body_hash` —
+  `delivery_conflict`.
+- `prompt_nack` требует `release_reservation: true` (иначе
+  `invalid_request`) и возвращает элемент в `queued`, снимая бронь.
+  Причина `send_unobserved` увеличивает `consecutive_unobserved`; с
+  третьего раза элемент получает `eligible_after_ms = now + 60 с`
+  (остальные элементы не блокируются). Поздний `nack` (неизвестный
+  элемент, не `inflight`, чужой потребитель, истёкшая бронь) —
+  `ignored: true` без изменения состояния.
+- `prompt_wait` — версионный long-poll по `state_version`, `timeout_ms`
+  ограничен 30 с. Ожидание срабатывает по ребру версии; истечение брони
+  и наступление backoff не будят ожидающего сами по себе, но
+  ограничивают время сна ближайшим дедлайном. Ответ: `changed`,
+  `guard_active`, `state_version`.
+- Регистрация потребителя проверяет вызывающего так же, как guard:
+  pid пира сокета должен совпадать с `pid`, а `pid` — входить в
+  процесс-группу панели (`input_guard_owner_mismatch`,
+  `input_guard_owner_not_pane_process`, `input_guard_dead_owner`).
+
+`state_version` растёт при постановке в очередь, выдаче, ack, nack,
+изменении регистрации потребителя, изменении состояния guard и очистке
+истёкших броней; переходы элементов `guards.json` не переписывают.
+
+Восстановление после рестарта (только при старте и регистрации
+рантайма панели; RPC-путь очередь не перечитывает): `inflight` и
+`in_memory` возвращаются в `queued` с очищенной бронью и
+`consumer_id`, `previous_session_files` сохраняется; квитанции
+`persisted` имеют приоритет над оставшимися файлами и удаляют их;
+дубликаты по `delivery_id`, записи чужой панели и `queue_seq == 0`, а
+также нечитаемые файлы отбрасываются с `warn!`. Следующий `queue_seq`
+берётся как максимум из сохранённого и `max(queue_seq) + 1`.
+
+Коды отказа outbox: `prompt_outbox_full`, `delivery_conflict`,
+`delivery_not_found`, `consumer_stale`, `invalid_request` (проверка
+параметров и `body_hash`), `input_guard_persistence_error` (ошибка
+записи на диск), `input_guard_capability_unavailable` (у панели нет
+рантайма).
+
+Ограничения: доверие к outbox-RPC и `clear` — локальный сокет;
+квитанций `persisted` не больше 5000 на панель (старые вытесняются);
+Windows-часть проверена только `cargo check`.
 
 ## Установка и обновление
 
