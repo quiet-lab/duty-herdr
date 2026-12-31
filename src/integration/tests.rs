@@ -3827,6 +3827,252 @@ fn pi_extension_refreshes_session_ref_before_agent_start_state() {
     assert!(report_session < publish_state);
 }
 
+const PI_OUTBOX_METHODS: [&str; 6] = [
+    "agent.prompt_status",
+    "agent.prompt_consumer_register",
+    "agent.prompt_next",
+    "agent.prompt_ack",
+    "agent.prompt_nack",
+    "agent.prompt_wait",
+];
+
+#[test]
+fn pi_extension_v11_pump_uses_only_the_dedicated_outbox_client() {
+    let legacy_client = PI_EXTENSION_ASSET
+        .find("function sendRequestAttempt(")
+        .zip(PI_EXTENSION_ASSET.find("type HerdrRpcResponse"))
+        .expect("v11 keeps the fire-and-forget client and adds the outbox client");
+    let (legacy_start, pump_start) = legacy_client;
+    let legacy = &PI_EXTENSION_ASSET[legacy_start..pump_start];
+    let pump = &PI_EXTENSION_ASSET[pump_start..];
+    assert!(legacy.contains("socket.on(\"data\", () => finish(true))"));
+    assert!(pump.contains("function callHerdrRpc<T = any>("));
+    for method in PI_OUTBOX_METHODS {
+        assert!(
+            !legacy.contains(method),
+            "sendRequestAttempt must not carry {method}"
+        );
+        assert!(
+            pump.contains(&format!("\"{method}\"")),
+            "pump uses {method}"
+        );
+    }
+    // One socket per request, buffered up to the newline, matched by id, with a
+    // socket-level timeout and destroy; named pipe on win32 as in v10.
+    assert!(pump.contains("net.createConnection(socketEndpoint!)"));
+    assert!(pump.contains("buffer.indexOf(\"\\n\")"));
+    assert!(pump.contains("response.id !== requestId"));
+    assert!(pump.contains("socket.setTimeout(timeoutMs"));
+    assert!(pump.contains("socket.destroy()"));
+    assert!(PI_EXTENSION_ASSET.contains(
+        "process.platform === \"win32\" && socketPath ? `\\\\\\\\.\\\\pipe\\\\${socketPath}` : socketPath"
+    ));
+    // The capability probe is read-only and an old Herdr (invalid_request) keeps v10.
+    let probe = pump
+        .find("callHerdrRpc(\"agent.prompt_status\", { pane_id: paneId }, 2000")
+        .expect("read-only probe");
+    let invalid = pump[probe..]
+        .find("probe.error?.code === \"invalid_request\"")
+        .expect("old Herdr detection");
+    assert!(pump[probe + invalid..].contains("outboxSupported = false;"));
+}
+
+#[test]
+fn pi_extension_v11_pump_is_tui_only_and_never_awaits_in_handlers() {
+    let session_start = PI_EXTENSION_ASSET
+        .find("pi.on(\"session_start\"")
+        .expect("session_start handler");
+    let events = &PI_EXTENSION_ASSET[session_start..];
+    let tui_gate = events.find("if (ctx?.mode !== \"tui\")").expect("TUI gate");
+    let generation = events
+        .find("beginPumpGeneration(event, ctx);")
+        .expect("pump generation starts on session_start");
+    assert!(tui_gate < generation);
+    // v10 reporting is untouched: the restore request precedes the session report
+    // and the state publication, and the only await in the handlers is the
+    // pre-existing session report of session_start.
+    let restore = events
+        .find("pi.events.emit(\"herdr:blocked:restore\"")
+        .expect("blocked restore");
+    let report = events.find("await reportSession(event?.reason);").unwrap();
+    assert!(restore < generation);
+    assert!(generation < report);
+    assert_eq!(
+        events.matches("await ").count(),
+        1,
+        "handlers never await RPC"
+    );
+    for trigger in [
+        "pi.on(\"agent_settled\"",
+        "pi.on(\"agent_end\"",
+        "pi.on(\"turn_end\"",
+        "pi.on(\"session_compact\"",
+        "pi.on(\"session_tree\"",
+    ] {
+        let start = events
+            .find(trigger)
+            .unwrap_or_else(|| panic!("{trigger} handler"));
+        let end = events[start + 1..]
+            .find("\n\n  pi.")
+            .map(|offset| start + 1 + offset)
+            .unwrap_or(events.len());
+        let handler = &events[start..end];
+        assert!(
+            handler.contains("schedulePump();"),
+            "{trigger} plans a pass"
+        );
+        assert!(
+            handler.contains("schedulePersistAndOrphanCheck();"),
+            "{trigger}"
+        );
+    }
+    // message_end only flags and defers: no fs call inside the handler.
+    let message_end = events.find("pi.on(\"message_end\"").unwrap();
+    let handler = &events[message_end..];
+    let end = handler[1..]
+        .find("\n\n  pi.")
+        .map(|offset| 1 + offset)
+        .unwrap_or(handler.len());
+    let message_end_handler = &handler[..end];
+    assert!(message_end_handler.contains("setImmediate("));
+    assert!(!message_end_handler.contains("fs."));
+    assert!(!message_end_handler.contains("callHerdrRpc"));
+}
+
+#[test]
+fn pi_extension_v11_dedup_is_disk_branch_tracking_then_send() {
+    let deliver = PI_EXTENSION_ASSET
+        .find("async function deliverItem(")
+        .expect("D4 delivery");
+    let pass = PI_EXTENSION_ASSET
+        .find("async function runPumpPass()")
+        .expect("pump pass");
+    let body = &PI_EXTENSION_ASSET[deliver..pass];
+    let disk = body.find("findOnDisk(").expect("disk search first");
+    let branch = body
+        .find("findPromptInBranch(")
+        .expect("active branch second");
+    let tracked = body.find("sentTracking.has(").expect("sent tracking third");
+    let send = body.find("pi.sendMessage(").expect("send last");
+    let tracked_set = body.find("sentTracking.set(").expect("tracked before send");
+    assert!(disk < branch && branch < tracked && tracked < tracked_set && tracked_set < send);
+    // The final block re-checks the branch and idleness synchronously, nacks busy
+    // without sending, and wraps sendMessage in try/catch without awaiting it.
+    let final_block = &body[tracked..];
+    assert!(
+        final_block
+            .find("findPromptInBranch(")
+            .expect("second branch check")
+            < final_block.find("sessionCtx.isIdle()").unwrap()
+    );
+    assert!(final_block.contains("fireNack(item.delivery_id, \"busy\", gen);"));
+    assert!(final_block.contains("customType: PROMPT_CUSTOM_TYPE"));
+    assert!(final_block.contains("delivery_id: item.delivery_id,"));
+    assert!(final_block.contains("body_hash: item.body_hash,"));
+    assert!(!PI_EXTENSION_ASSET.contains("await pi.sendMessage"));
+    let send_call = &PI_EXTENSION_ASSET[send + "pi.sendMessage(".len()..];
+    let send_end = send_call.find(';').expect("sendMessage statement ends");
+    assert!(
+        !send_call[..send_end].contains(".catch"),
+        "sendMessage returns void; the orphan watchdog is its safety net"
+    );
+    // persisted:true is only produced for a row read from disk (branch A and P1).
+    assert_eq!(PI_EXTENSION_ASSET.matches("persisted: true").count(), 1);
+    assert_eq!(PI_EXTENSION_ASSET.matches("persisted: false").count(), 1);
+    assert!(PI_EXTENSION_ASSET.contains("getBranch()"));
+    assert!(!PI_EXTENSION_ASSET.contains("getEntries()"));
+    assert!(PI_EXTENSION_ASSET.contains("ORPHAN_GRACE_MS = 5000;"));
+    assert!(PI_EXTENSION_ASSET.contains("fireNack(deliveryId, \"send_unobserved\", gen);"));
+    let orphan = PI_EXTENSION_ASSET
+        .find("async function orphanCheck(")
+        .expect("orphan watchdog");
+    let orphan_body = &PI_EXTENSION_ASSET[orphan..];
+    let idle_check = orphan_body
+        .find("if (sessionCtx.isIdle() !== true || sessionCtx.hasPendingMessages())")
+        .expect("synchronous idle check as the last step");
+    let release = orphan_body[idle_check..]
+        .find("fireNack(deliveryId, \"send_unobserved\", gen);")
+        .expect("release after the idle check");
+    assert!(!orphan_body[idle_check..idle_check + release].contains("await "));
+}
+
+#[test]
+fn pi_extension_v11_subscribes_protection_ready_once_and_stops_on_shutdown() {
+    assert_eq!(
+        PI_EXTENSION_ASSET
+            .matches("pi.events.on(\"herdr:ask_user_protection_ready\"")
+            .count(),
+        1
+    );
+    let subscribe = PI_EXTENSION_ASSET
+        .find("pi.events.on(\"herdr:ask_user_protection_ready\"")
+        .unwrap();
+    let session_start = PI_EXTENSION_ASSET.find("pi.on(\"session_start\"").unwrap();
+    assert!(
+        subscribe < session_start,
+        "subscription at the factory top level, before session_start"
+    );
+    assert!(PI_EXTENSION_ASSET.contains("PROTECTION_GRACE_MS = 800;"));
+    assert!(PI_EXTENSION_ASSET.contains("WATCHDOG_INTERVAL_MS = 2000;"));
+    assert!(PI_EXTENSION_ASSET.contains("protectionGraceTimer.unref?.();"));
+    assert!(PI_EXTENSION_ASSET.contains("watchdogTimer.unref?.();"));
+    // Every shutdown reason disposes the generation.
+    let shutdown = PI_EXTENSION_ASSET
+        .find("pi.on(\"session_shutdown\"")
+        .expect("session_shutdown handler");
+    let handler = &PI_EXTENSION_ASSET[shutdown..];
+    let stop = handler
+        .find("stopPump(event?.reason);")
+        .expect("any reason stops the pump");
+    assert!(!handler[..stop].contains("reason ==="));
+    let stop_fn = PI_EXTENSION_ASSET
+        .find("function stopPump(")
+        .expect("stopPump");
+    let stop_body =
+        &PI_EXTENSION_ASSET[stop_fn..PI_EXTENSION_ASSET.find("function schedulePump()").unwrap()];
+    for fragment in [
+        "stopped = true;",
+        "pumpDisposed = true;",
+        "clearWatchdog();",
+        "stopProtectionGrace();",
+        "socket.destroy();",
+        "sessionEpoch += 1;",
+        "sentTracking.clear();",
+        "inMemoryUnpersisted.clear();",
+        "pendingPersistedAcks.clear();",
+    ] {
+        assert!(stop_body.contains(fragment), "stopPump misses {fragment}");
+    }
+    // The consumer registration is per session_start with a fresh consumer id.
+    let begin = PI_EXTENSION_ASSET
+        .find("function beginPumpGeneration(")
+        .expect("generation");
+    let begin_body = &PI_EXTENSION_ASSET[begin
+        ..PI_EXTENSION_ASSET
+            .find("// --- v11 pump: D4 dedup")
+            .unwrap()];
+    assert!(begin_body.contains("stopPump(undefined);"));
+    assert!(begin_body.contains("consumerId = randomUUID();"));
+    assert!(begin_body.contains("event.previousSessionFile"));
+    let register = PI_EXTENSION_ASSET
+        .find("function registerParams()")
+        .expect("registration params");
+    let register_body = &PI_EXTENSION_ASSET[register
+        ..PI_EXTENSION_ASSET
+            .find("async function registerConsumer(")
+            .unwrap()];
+    assert!(register_body.contains("pid: process.pid"));
+    assert!(register_body.contains("params.previous_session_file = generationPreviousSessionFile;"));
+    // Versioned long-poll feeds the pump and backs off on errors.
+    assert!(PI_EXTENSION_ASSET.contains("after_version: lastSeenVersion"));
+    assert!(PI_EXTENSION_ASSET.contains("timeout_ms: PROMPT_WAIT_TIMEOUT_MS"));
+    assert!(PI_EXTENSION_ASSET.contains("lastSeenVersion = Math.max(lastSeenVersion, version)"));
+    // The consumer_stale answer re-registers with a new consumer id.
+    assert!(
+        PI_EXTENSION_ASSET.contains("consumerId = randomUUID();\n    await registerConsumer(gen);")
+    );
+}
+
 #[test]
 fn omp_extension_refreshes_session_ref_before_agent_start_state() {
     let agent_start = OMP_EXTENSION_ASSET

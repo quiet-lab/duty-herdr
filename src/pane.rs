@@ -1626,6 +1626,7 @@ pub struct PaneRuntime {
     pane_id: PaneId,
     terminal: Arc<PaneTerminal>,
     io: PaneRuntimeIo,
+    input_gate: Arc<crate::pty::input_guard::SyntheticInputGate>,
     current_size: Cell<(u16, u16, u32, u32)>,
     child_pid: Arc<AtomicU32>,
     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
@@ -1823,11 +1824,34 @@ impl PaneRuntimeIo {
         }
     }
 
-    fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+    fn try_send_bytes(
+        &self,
+        bytes: Bytes,
+        origin: crate::pty::input_guard::InputOrigin,
+        _input_gate: &Arc<crate::pty::input_guard::SyntheticInputGate>,
+    ) -> Result<(), crate::pty::input_guard::InputEnqueueError> {
         match self {
-            PaneRuntimeIo::Actor(actor) => actor.try_write_user_input(bytes),
+            PaneRuntimeIo::Actor(actor) => actor.try_write_user_input(bytes, origin),
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { sender, .. } => sender.try_send(bytes),
+            PaneRuntimeIo::TestChannel { sender, .. } => {
+                let inner = _input_gate
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
+                    return Err(
+                        crate::pty::input_guard::InputEnqueueError::GuardRejectedBeforeEnqueue,
+                    );
+                }
+                sender.try_send(bytes).map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(bytes) => {
+                        crate::pty::input_guard::InputEnqueueError::Full(bytes)
+                    }
+                    mpsc::error::TrySendError::Closed(bytes) => {
+                        crate::pty::input_guard::InputEnqueueError::Closed(bytes)
+                    }
+                })
+            }
         }
     }
 
@@ -1849,15 +1873,30 @@ impl PaneRuntimeIo {
         text: Bytes,
         enter: Bytes,
         echo: crate::pty::actor::SubmissionEcho,
+        origin: crate::pty::input_guard::InputOrigin,
+        _input_gate: &Arc<crate::pty::input_guard::SyntheticInputGate>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
         match self {
-            PaneRuntimeIo::Actor(actor) => actor.queue_echo_confirmed_submission(text, enter, echo),
+            PaneRuntimeIo::Actor(actor) => {
+                actor.queue_echo_confirmed_submission(text, enter, echo, origin)
+            }
             #[cfg(test)]
             PaneRuntimeIo::TestChannel {
                 sender,
                 output_watch,
                 ..
             } => {
+                let inner = _input_gate
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        crate::pty::input_guard::GuardRejectedBeforeEnqueue,
+                    ));
+                }
+                drop(inner);
                 let sender = sender.clone();
                 let (output_tx, output_rx) = std::sync::mpsc::channel();
                 *output_watch
@@ -1882,14 +1921,27 @@ impl PaneRuntimeIo {
         enter: Bytes,
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
+        origin: crate::pty::input_guard::InputOrigin,
+        _input_gate: &Arc<crate::pty::input_guard::SyntheticInputGate>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
         match self {
             PaneRuntimeIo::Actor(actor) => {
-                actor.queue_user_input_submission(text, enter, delay, deadline)
+                actor.queue_user_input_submission(text, enter, delay, deadline, origin)
             }
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => {
                 let _ = deadline;
+                let inner = _input_gate
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if crate::pty::input_guard::blocks_on_enqueue(&origin, &inner) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        crate::pty::input_guard::GuardRejectedBeforeEnqueue,
+                    ));
+                }
+                drop(inner);
                 let sender = sender.clone();
                 let (reply_tx, reply_rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
@@ -2893,10 +2945,16 @@ impl PaneRuntime {
             events,
         );
 
+        let input_gate = match &io {
+            PaneRuntimeIo::Actor(actor) => actor.input_gate(),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => unreachable!(),
+        };
         Ok(Self {
             pane_id,
             terminal,
             io,
+            input_gate,
             current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
             child_pid,
             reported_cwd,
@@ -3537,10 +3595,16 @@ impl PaneRuntime {
             (None, Arc::new(Notify::new()), Arc::new(Mutex::new(None)))
         };
 
+        let input_gate = match &io {
+            PaneRuntimeIo::Actor(actor) => actor.input_gate(),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => unreachable!(),
+        };
         Ok(Self {
             pane_id,
             terminal,
             io,
+            input_gate,
             current_size: Cell::new((rows, cols, 0, 0)),
             child_pid,
             reported_cwd,
@@ -3966,8 +4030,26 @@ impl PaneRuntime {
         self.terminal.encode_terminal_key(key)
     }
 
-    pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        self.io.try_send_bytes(bytes)
+    pub fn input_gate(&self) -> Arc<crate::pty::input_guard::SyntheticInputGate> {
+        Arc::clone(&self.input_gate)
+    }
+
+    pub fn input_guard_barriers(&self) -> crate::pty::input_guard::InputGuardBarriers {
+        match &self.io {
+            PaneRuntimeIo::Actor(actor) => actor.input_guard_barriers(),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => {
+                crate::pty::input_guard::InputGuardBarriers::noop()
+            }
+        }
+    }
+
+    pub fn try_send_bytes(
+        &self,
+        bytes: Bytes,
+        origin: crate::pty::input_guard::InputOrigin,
+    ) -> Result<(), crate::pty::input_guard::InputEnqueueError> {
+        self.io.try_send_bytes(bytes, origin, &self.input_gate)
     }
 
     /// Preflight a complete API command without changing input queue semantics.
@@ -3998,6 +4080,7 @@ impl PaneRuntime {
         echo_text: &str,
         timeout: std::time::Duration,
         retries: u8,
+        origin: crate::pty::input_guard::InputOrigin,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
         let probe =
             input_echo::echo_probe(self.terminal.clone(), self.content_seq.clone(), echo_text);
@@ -4009,6 +4092,8 @@ impl PaneRuntime {
                 timeout,
                 retries,
             },
+            origin,
+            &self.input_gate,
         )
     }
 
@@ -4019,13 +4104,18 @@ impl PaneRuntime {
         enter: Bytes,
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
+        origin: crate::pty::input_guard::InputOrigin,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
         self.io
-            .queue_user_input_submission(text, enter, delay, deadline)
+            .queue_user_input_submission(text, enter, delay, deadline, origin, &self.input_gate)
     }
 
-    pub fn try_send_paste(&self, text: String) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        self.try_send_bytes(self.paste_payload(text))
+    pub fn try_send_paste(
+        &self,
+        text: String,
+        origin: crate::pty::input_guard::InputOrigin,
+    ) -> Result<(), crate::pty::input_guard::InputEnqueueError> {
+        self.try_send_bytes(self.paste_payload(text), origin)
     }
 
     fn paste_payload(&self, text: String) -> Bytes {
@@ -4039,7 +4129,11 @@ impl PaneRuntime {
         Bytes::from(payload)
     }
 
-    pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {
+    pub fn try_send_focus_event(
+        &self,
+        event: crate::ghostty::FocusEvent,
+        origin: crate::pty::input_guard::InputOrigin,
+    ) -> bool {
         if !self.focus_reporting_enabled() {
             return false;
         }
@@ -4047,8 +4141,17 @@ impl PaneRuntime {
         let Ok(bytes) = crate::ghostty::encode_focus(event) else {
             return false;
         };
-        if let Err(err) = self.try_send_bytes(Bytes::from(bytes)) {
-            warn!(err = %err, ?event, "failed to forward pane focus event");
+        match self.try_send_bytes(Bytes::from(bytes), origin) {
+            Err(crate::pty::input_guard::InputEnqueueError::GuardRejectedBeforeEnqueue) => {
+                tracing::debug!(
+                    ?event,
+                    "suppressed synthetic pane focus event by input guard"
+                );
+            }
+            Err(err) => {
+                warn!(err = %err, ?event, "failed to forward pane focus event");
+            }
+            Ok(()) => {}
         }
         true
     }
@@ -4227,6 +4330,7 @@ impl PaneRuntime {
     #[cfg(unix)]
     pub(crate) fn test_with_actor(actor: PtyIoActorHandle) -> Self {
         let (mut runtime, _) = Self::test_with_channel(80, 24);
+        runtime.input_gate = actor.input_gate();
         runtime.io = PaneRuntimeIo::Actor(actor);
         runtime
     }
@@ -4419,6 +4523,7 @@ impl PaneRuntime {
                     resize_tx,
                     output_watch: Arc::default(),
                 },
+                input_gate: crate::pty::input_guard::SyntheticInputGate::new(pane_id.raw()),
                 current_size: Cell::new((rows, cols, 0, 0)),
                 child_pid: Arc::new(AtomicU32::new(0)),
                 reported_cwd: Arc::new(Mutex::new(None)),
@@ -5792,9 +5897,30 @@ mod tests {
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             screen_cursor: Default::default(),
+            input_gate: crate::pty::input_guard::SyntheticInputGate::new(pane_id.raw()),
         };
 
-        assert!(runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));
+        assert!(runtime.try_send_focus_event(
+            crate::ghostty::FocusEvent::Gained,
+            crate::pty::input_guard::InputOrigin::UserAttach,
+        ));
+        assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"\x1b[I"));
+    }
+
+    #[tokio::test]
+    async fn synthetic_focus_is_suppressed_by_guard_but_attach_focus_passes() {
+        let (runtime, mut rx) =
+            PaneRuntime::test_with_channel_and_scrollback_bytes(80, 24, 0, b"\x1b[?1004h", 4);
+        runtime.input_gate.update(|inner| inner.closed = true);
+        assert!(runtime.try_send_focus_event(
+            crate::ghostty::FocusEvent::Gained,
+            crate::pty::input_guard::InputOrigin::Synthetic,
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(runtime.try_send_focus_event(
+            crate::ghostty::FocusEvent::Gained,
+            crate::pty::input_guard::InputOrigin::UserAttach,
+        ));
         assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"\x1b[I"));
     }
 
@@ -5834,9 +5960,13 @@ mod tests {
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             screen_cursor: Default::default(),
+            input_gate: crate::pty::input_guard::SyntheticInputGate::new(pane_id.raw()),
         };
 
-        assert!(!runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));
+        assert!(!runtime.try_send_focus_event(
+            crate::ghostty::FocusEvent::Gained,
+            crate::pty::input_guard::InputOrigin::UserAttach,
+        ));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), rx.recv())
                 .await

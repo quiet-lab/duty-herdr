@@ -2,7 +2,10 @@ pub(super) use std::fs;
 pub(super) use std::io::{BufRead, BufReader, Write};
 pub(super) use std::os::unix::net::{UnixListener, UnixStream};
 pub(super) use std::path::{Path, PathBuf};
-pub(super) use std::process::{Command, Stdio};
+pub(super) use std::process::Command;
+// Shared re-export: only some CLI suites spawn child processes directly.
+#[allow(unused_imports)]
+pub(super) use std::process::Stdio;
 pub(super) use std::thread;
 pub(super) use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 

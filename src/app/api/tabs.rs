@@ -94,7 +94,10 @@ impl App {
         match result {
             Ok((tab_idx, terminal, runtime)) => {
                 self.terminal_runtimes.insert(terminal.id.clone(), runtime);
+                let terminal_id = terminal.id.clone();
                 self.state.terminals.insert(terminal.id.clone(), terminal);
+                let root_pane = self.state.workspaces[ws_idx].tabs[tab_idx].root_pane;
+                self.register_input_guard_runtime(ws_idx, root_pane, &terminal_id);
                 self.state.remove_alias_shadowed_by_new_pane(
                     self.state.workspaces[ws_idx].tabs[tab_idx].root_pane,
                 );

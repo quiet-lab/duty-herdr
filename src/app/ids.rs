@@ -1,6 +1,62 @@
 use super::App;
 
 impl App {
+    pub(crate) fn register_input_guard_runtime(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        terminal_id: &crate::terminal::TerminalId,
+    ) {
+        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return;
+        };
+        let Some(runtime) = self.terminal_runtimes.get(terminal_id) else {
+            return;
+        };
+        self.input_guard_hub.register(
+            public_pane_id,
+            terminal_id.to_string(),
+            runtime.input_gate(),
+            runtime.input_guard_barriers(),
+            runtime.child_pid().unwrap_or(0),
+        );
+    }
+
+    pub(crate) fn register_all_input_guard_runtimes(&self) {
+        let targets: Vec<_> = self
+            .state
+            .workspaces
+            .iter()
+            .enumerate()
+            .flat_map(|(ws_idx, workspace)| {
+                workspace.tabs.iter().flat_map(move |tab| {
+                    tab.layout
+                        .pane_ids()
+                        .into_iter()
+                        .map(move |pane_id| (ws_idx, pane_id))
+                })
+            })
+            .filter_map(|(ws_idx, pane_id)| {
+                self.state.workspaces[ws_idx]
+                    .terminal_id(pane_id)
+                    .cloned()
+                    .map(|terminal_id| (ws_idx, pane_id, terminal_id))
+            })
+            .collect();
+        for (ws_idx, pane_id, terminal_id) in targets {
+            self.register_input_guard_runtime(ws_idx, pane_id, &terminal_id);
+        }
+    }
+
+    pub(crate) fn unregister_input_guard_runtime(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+        handoff: bool,
+    ) {
+        self.input_guard_hub
+            .unregister_terminal(terminal_id.as_str(), handoff);
+    }
+
     pub(crate) fn find_pane(
         &self,
         pane_id: crate::layout::PaneId,

@@ -466,8 +466,12 @@ impl HeadlessServer {
         target: &ShellFocusTarget,
         event: crate::ghostty::FocusEvent,
     ) {
-        self.app
-            .send_pane_focus_event(target.workspace_index, target.pane_id, event);
+        self.app.send_pane_focus_event(
+            target.workspace_index,
+            target.pane_id,
+            event,
+            crate::pty::input_guard::InputOrigin::UserAttach,
+        );
     }
 
     fn shell_location_focus_transitions(

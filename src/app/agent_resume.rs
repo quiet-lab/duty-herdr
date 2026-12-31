@@ -296,8 +296,34 @@ impl App {
         };
 
         let mut input = resume_command;
+        let public_pane_id = self
+            .find_pane(pane_id)
+            .and_then(|(ws_idx, _)| self.public_pane_id(ws_idx, pane_id));
+        if public_pane_id
+            .as_deref()
+            .is_some_and(|pane_id| self.input_guard_hub.recovery_blocked_pane(pane_id))
+        {
+            tracing::warn!(
+                pane = pane_id.raw(),
+                "deferred agent resume blocked by live input guard owner"
+            );
+            runtime.shutdown();
+            return false;
+        }
+        if let Some(public_pane_id) = public_pane_id {
+            self.input_guard_hub.register(
+                public_pane_id,
+                terminal_id.to_string(),
+                runtime.input_gate(),
+                runtime.input_guard_barriers(),
+                runtime.child_pid().unwrap_or(0),
+            );
+        }
         input.push('\r');
-        if let Err(err) = runtime.try_send_bytes(Bytes::from(input)) {
+        if let Err(err) = runtime.try_send_bytes(
+            Bytes::from(input),
+            crate::pty::input_guard::InputOrigin::RecoveryControl,
+        ) {
             tracing::warn!(
                 pane = pane_id.raw(),
                 terminal = %terminal_id,

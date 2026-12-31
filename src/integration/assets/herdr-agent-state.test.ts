@@ -129,8 +129,9 @@ async function startRecordingServer(name: string): Promise<unknown[]> {
       if (newline === -1) {
         return;
       }
-      requests.push(JSON.parse(input.slice(0, newline)));
-      socket.end("{}\n");
+      const request = JSON.parse(input.slice(0, newline));
+      requests.push(request);
+      respondLikeOldHerdr(socket, request);
     });
   });
   server = recordingServer;
@@ -300,9 +301,14 @@ test("Pi reports a Windows session path", async () => {
       },
     },
   );
-  await waitFor(() => requests.length === 2);
+  await waitFor(() => requests.length === 3);
 
-  expect(requests.map(requestSessionPath)).toEqual([sessionPath, sessionPath]);
+  expect(requests.map((request) => (isRecord(request) ? request.method : undefined))).toEqual([
+    "agent.prompt_status",
+    "pane.report_agent_session",
+    "pane.report_agent",
+  ]);
+  expect(requests.filter(isReport).map(requestSessionPath)).toEqual([sessionPath, sessionPath]);
 });
 
 test("Pi emits blocked restore before the first state publication", async () => {
@@ -351,7 +357,7 @@ test("Pi reports idle only after the agent settles", async () => {
   const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
   install(pi);
 
-  expect(completionHandlers(handlers)).toEqual(["agent_settled"]);
+  expect(completionHandlers(handlers)).toEqual(["agent_end", "agent_settled"]);
   let idle = true;
   const context = piContext(() => idle);
   await handlers.get("session_start")?.({ reason: "startup" }, context);
@@ -361,7 +367,8 @@ test("Pi reports idle only after the agent settles", async () => {
   handlers.get("agent_start")?.({}, context);
   await waitFor(() => requestStates(requests).length === 2);
   expect(requestStates(requests)).toEqual(["idle", "working"]);
-  expect(handlers.has("agent_end")).toBe(false);
+  // v11 registers agent_end only to schedule pump work; it never publishes state.
+  expect(handlers.has("agent_end")).toBe(true);
 
   const requestCountBeforeStaleSettlement = requests.length;
   handlers.get("agent_settled")?.({}, context);
@@ -473,6 +480,11 @@ test("Pi waits for a replacement session report before publishing state", async 
       }
       const request = JSON.parse(input.slice(0, newline));
       requests.push(request);
+      if (isRecord(request) && request.method === "agent.prompt_status") {
+        // v11 probes the outbox capability before the session report is answered.
+        respondLikeOldHerdr(socket, request);
+        return;
+      }
       if (isRecord(request) && request.method === "pane.report_agent_session") {
         acknowledgeSessionReport = () => socket.end("{}\n");
         return;
@@ -526,10 +538,31 @@ test("Pi waits for a replacement session report before publishing state", async 
     await Bun.sleep(5);
   }
   expect(requests.map((request) => (isRecord(request) ? request.method : undefined))).toEqual([
+    "agent.prompt_status",
     "pane.report_agent_session",
     "pane.report_agent",
   ]);
 });
+
+// The v10 contract of these mocks: any data answers a fire-and-forget report,
+// while the outbox probe of v11 sees an old Herdr without the pump RPCs, so the
+// extension keeps behaving exactly like v10.
+function respondLikeOldHerdr(socket: net.Socket, request: unknown) {
+  if (
+    isRecord(request) &&
+    typeof request.method === "string" &&
+    request.method.startsWith("agent.prompt_")
+  ) {
+    socket.end(
+      `${JSON.stringify({
+        id: request.id,
+        error: { code: "invalid_request", message: "unknown method" },
+      })}\n`,
+    );
+    return;
+  }
+  socket.end("{}\n");
+}
 
 async function startDroppedFirstResponseServer(name: string) {
   const recordingSocketPath = join(tmpdir(), `herdr-${name}-${process.pid}.sock`);
@@ -537,11 +570,11 @@ async function startDroppedFirstResponseServer(name: string) {
   await rm(recordingSocketPath, { force: true });
 
   let connectionCount = 0;
+  let dropped = false;
   const attemptedRequests: unknown[] = [];
   const deliveredRequests: unknown[] = [];
   const recordingServer = createServer((socket) => {
     connectionCount += 1;
-    const connectionNumber = connectionCount;
     let input = "";
     socket.setEncoding("utf8");
     socket.on("data", (chunk) => {
@@ -551,8 +584,17 @@ async function startDroppedFirstResponseServer(name: string) {
         return;
       }
       const request = JSON.parse(input.slice(0, newline));
+      if (
+        isRecord(request) &&
+        typeof request.method === "string" &&
+        request.method.startsWith("agent.prompt_")
+      ) {
+        respondLikeOldHerdr(socket, request);
+        return;
+      }
       attemptedRequests.push(request);
-      if (connectionNumber === 1) {
+      if (!dropped) {
+        dropped = true;
         return;
       }
       deliveredRequests.push(request);
@@ -687,6 +729,14 @@ test("Pi retries working state after an unanswered socket attempt", async () => 
 
 function completionHandlers(handlers: Map<string, Handler>): string[] {
   return ["agent_end", "agent_settled"].filter((event) => handlers.has(event));
+}
+
+function isReport(request: unknown): boolean {
+  return (
+    isRecord(request) &&
+    typeof request.method === "string" &&
+    request.method.startsWith("pane.report_agent")
+  );
 }
 
 function piContext(isIdle: () => boolean) {

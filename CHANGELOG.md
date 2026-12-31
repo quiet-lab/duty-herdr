@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+- Input guard for TUI dialogs: while an agent question holds a pane guard, synthetic input to that pane is held with `input_guard_active`, and an accepted submission cancelled by the guard fails with `input_guard_cancelled_inflight`.
+- Operator commands `herdr pane input-guard status`, `herdr pane input-guard release` and `herdr pane input-guard clear` inspect a pane guard, reconcile a question whose recorded owner is dead, and clear a guard with an audit record. The release command never removes a live foreign owner.
+- Durable prompt outbox: `herdr agent prompt --queue --delivery-id` enqueues a prompt without writing to the pane, and the `agent.prompt_status`, `agent.prompt_consumer_register`, `agent.prompt_next`, `agent.prompt_ack`, `agent.prompt_nack` and `agent.prompt_wait` methods deliver it to a structured consumer exactly once per delivery id.
+- Pi integration v11 pumps the prompt outbox in TUI sessions.
+
+### Changed
+- `pane send-text`, `pane send-keys`, `pane run` and `agent prompt` accept `--force` to bypass the input guard, and the blocked-agent check for prompts, with an audited synthetic write. `--force` and the prompt delivery flags are recognised in any argument position; `--` ends flag parsing, so text that must contain a literal `--force` is sent as `herdr pane send-text <PANE_ID> -- --force`.
+
 ## [0.9.5] - 2026-10-14
 
 This is a hotfix release for v0.9.4. See the v0.9.4 notes for the full feature release: https://github.com/herdrdev/herdr/releases/tag/v0.9.4

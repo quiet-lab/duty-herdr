@@ -235,6 +235,11 @@ pub fn process_start_token(_pid: u32) -> Option<u64> {
     None
 }
 
+/// Unsupported platforms cannot authenticate a process generation.
+pub fn process_matches_start_token(_pid: u32, _start_token: u64) -> bool {
+    false
+}
+
 /// Unsupported platform stub.
 pub fn live_pane_process_group(_shell_pid: u32, _pid: u32, _start_token: u64) -> Option<u32> {
     None

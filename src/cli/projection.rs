@@ -39,9 +39,119 @@ pub(crate) fn parse<T>(
     args: &[String],
     from_matches: impl FnOnce(&ArgMatches) -> Result<T, ParseError>,
 ) -> Result<T, ParseError> {
-    let args = protect_verbatim_slots(&command, args);
+    let args = prepare_args(&command, args)?;
     let matches = command.no_binary_name(true).try_get_matches_from(args)?;
     from_matches(&matches)
+}
+
+/// Готовит argv к разбору. Команды, у которых есть verbatim-операнд и
+/// операторская опция (guard/доставка), получают стандартную конвенцию:
+/// операторская опция распознаётся в любой позиции argv, а `--` завершает
+/// разбор флагов. Все остальные команды разбираются по-прежнему.
+fn prepare_args(command: &Command, args: &[String]) -> Result<Vec<String>, ParseError> {
+    let (leaf, start) = select_leaf(command, args);
+    let positionals: Vec<&Arg> = leaf.get_positionals().collect();
+    let operator_command = leaf.get_arguments().any(is_operator)
+        && positionals.iter().any(|argument| is_verbatim(argument))
+        // `--` у `last`-аргумента принадлежит самому clap: его не трогаем.
+        && !positionals.iter().any(|argument| argument.is_last_set());
+    if !operator_command {
+        return Ok(protect_verbatim_slots(command, args));
+    }
+
+    let mut hoisted: Vec<String> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    // Первый токен после `--`: он и все следующие всегда остаются текстом.
+    let mut literal_from = usize::MAX;
+    let mut tokens = args[start..].iter();
+    let mut flags_ended = false;
+    let mut expects_value = false;
+    while let Some(token) = tokens.next() {
+        if flags_ended {
+            if literal_from == usize::MAX {
+                literal_from = rest.len();
+            }
+            rest.push(token.clone());
+            continue;
+        }
+        if token == "--" {
+            // Разделитель конца разбора флагов: сам в панель не уходит.
+            flags_ended = true;
+            continue;
+        }
+        // Значение ранее объявленной опции операторской опцией не считается.
+        if expects_value {
+            expects_value = false;
+            rest.push(token.clone());
+            continue;
+        }
+        match declared_option(leaf, token) {
+            Some(option) if is_operator(option) => {
+                hoisted.push(token.clone());
+                if option.get_action().takes_values() && !token.contains('=') {
+                    if let Some(value) = tokens.next() {
+                        hoisted.push(value.clone());
+                    }
+                }
+            }
+            Some(option) => {
+                expects_value = option.get_action().takes_values() && !token.contains('=');
+                rest.push(token.clone());
+            }
+            None => rest.push(token.clone()),
+        }
+    }
+    protect_verbatim_tokens(leaf, &mut rest, literal_from);
+    literal_tokens_stay_operands(leaf, &rest, literal_from)?;
+
+    let mut prepared = args[..start].to_vec();
+    prepared.extend(hoisted);
+    prepared.extend(rest);
+    Ok(prepared)
+}
+
+/// После `--` флагов нет: токен, которому не хватило позиционного слота (или
+/// слот не принимает слова с дефисом), не должен молча стать опцией.
+fn literal_tokens_stay_operands(
+    leaf: &Command,
+    tokens: &[String],
+    literal_from: usize,
+) -> Result<(), ParseError> {
+    if literal_from == usize::MAX {
+        return Ok(());
+    }
+    let mut positionals: Vec<&Arg> = leaf.get_positionals().collect();
+    positionals.sort_by_key(|argument| argument.get_index().unwrap_or(usize::MAX));
+    let mut slots: Vec<(usize, usize, &Arg)> = Vec::new();
+    let mut cursor = 0usize;
+    for argument in positionals {
+        let max = argument
+            .get_num_args()
+            .map_or(1, |range| range.max_values());
+        let end = if max > 1 { usize::MAX } else { cursor + max };
+        slots.push((cursor, end, argument));
+        cursor = end;
+        if end == usize::MAX {
+            break;
+        }
+    }
+    for (index, token) in tokens.iter().enumerate().skip(literal_from) {
+        if !token.starts_with('-') {
+            continue;
+        }
+        let accepted = slots
+            .iter()
+            .find(|(start, end, _)| index >= *start && index < *end)
+            .is_some_and(|(_, _, argument)| {
+                is_verbatim(argument) || argument.is_allow_hyphen_values_set()
+            });
+        if !accepted {
+            return Err(ParseError::Usage(format!(
+                "unexpected argument after `--`: {token}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// An API-backed subcommand: the request id it sends and how its matches become the method.
@@ -193,6 +303,34 @@ fn is_verbatim(argument: &Arg) -> bool {
     argument.get_value_parser().type_id() == TypeId::of::<VerbatimText>()
 }
 
+/// Marks an operator option (input guard / delivery) by value type, like
+/// verbatim operands. A leaf that declares one switches to `--`-terminated
+/// parsing, so the option is recognised in any argv position.
+#[derive(Clone)]
+struct OperatorText(String);
+
+#[derive(Clone)]
+struct OperatorOption;
+
+impl TypedValueParser for OperatorOption {
+    type Value = OperatorText;
+
+    fn parse_ref(
+        &self,
+        command: &Command,
+        argument: Option<&Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<OperatorText, clap::Error> {
+        StringValueParser::new()
+            .parse_ref(command, argument, value)
+            .map(OperatorText)
+    }
+}
+
+fn is_operator(argument: &Arg) -> bool {
+    argument.get_value_parser().type_id() == TypeId::of::<OperatorText>()
+}
+
 /// The innermost subcommand named by `args` and the index of its first argument.
 fn select_leaf<'a>(command: &'a Command, args: &[String]) -> (&'a Command, usize) {
     let mut leaf = command;
@@ -243,8 +381,15 @@ pub(crate) fn operands<'a>(command: &Command, args: &'a [String]) -> Vec<&'a str
 /// Clap from treating them as options and is removed by `Input::verbatim`.
 fn protect_verbatim_slots(command: &Command, args: &[String]) -> Vec<String> {
     let (leaf, start) = select_leaf(command, args);
-    let operands = &args[start..];
     let mut protected = args.to_vec();
+    protect_verbatim_tokens(leaf, &mut protected[start..], usize::MAX);
+    protected
+}
+
+/// Защищает токены, попадающие в verbatim-слоты. Токены начиная с
+/// `literal_from` (то есть после разделителя `--`) защищаются всегда: после
+/// `--` флагов больше нет.
+fn protect_verbatim_tokens(leaf: &Command, tokens: &mut [String], literal_from: usize) {
     for argument in leaf
         .get_positionals()
         .filter(|argument| is_verbatim(argument))
@@ -252,39 +397,38 @@ fn protect_verbatim_slots(command: &Command, args: &[String]) -> Vec<String> {
         let Some(slot) = argument.get_index().and_then(|index| index.checked_sub(1)) else {
             continue;
         };
-        // Positions are only fixed while no declared option precedes the slot.
-        if slot >= operands.len()
-            || operands[..slot]
-                .iter()
-                .any(|arg| declared_option(leaf, arg).is_some())
-        {
+        if slot >= tokens.len() {
             continue;
         }
         let end = if argument
             .get_num_args()
             .is_some_and(|range| range.max_values() > 1)
         {
-            operands.len()
+            tokens.len()
         } else {
             slot + 1
         };
+        // Positions are only fixed while no declared option precedes the slot.
+        let option_precedes = tokens[..slot]
+            .iter()
+            .any(|token| declared_option(leaf, token).is_some());
         // A lone flag declared as this operand's alternative (`rename ID --clear`) stays a flag.
-        if end == operands.len() && end == slot + 1 {
-            let token = operands[slot].as_str();
-            if leaf.get_arg_conflicts_with(argument).iter().any(|flag| {
+        let lone_alternative = end == tokens.len()
+            && end == slot + 1
+            && leaf.get_arg_conflicts_with(argument).iter().any(|flag| {
                 flag.get_long()
-                    .is_some_and(|long| token.strip_prefix("--") == Some(long))
-            }) {
+                    .is_some_and(|long| tokens[slot].strip_prefix("--") == Some(long))
+            });
+        for (index, token) in tokens.iter_mut().enumerate().take(end).skip(slot) {
+            let literal = index >= literal_from;
+            if !literal && (option_precedes || lone_alternative) {
                 continue;
             }
-        }
-        for token in &mut protected[start + slot..start + end] {
             if token.starts_with('-') || token.starts_with(VERBATIM_ESCAPE) {
                 token.insert(0, VERBATIM_ESCAPE);
             }
         }
     }
-    protected
 }
 
 fn string_values(matches: &ArgMatches, argument: &Arg) -> Vec<String> {
@@ -292,6 +436,11 @@ fn string_values(matches: &ArgMatches, argument: &Arg) -> Vec<String> {
     if is_verbatim(argument) {
         matches
             .get_many::<VerbatimText>(id)
+            .map(|values| values.map(|value| value.0.clone()).collect())
+            .unwrap_or_default()
+    } else if is_operator(argument) {
+        matches
+            .get_many::<OperatorText>(id)
             .map(|values| values.map(|value| value.0.clone()).collect())
             .unwrap_or_default()
     } else {
@@ -382,6 +531,15 @@ impl<T> Input<T> {
     /// Reject a repeated option instead of letting the last occurrence win.
     pub(crate) fn once(mut self) -> Self {
         self.once = true;
+        self
+    }
+
+    /// Помечает опцию как операторскую (input guard/доставка): её токен
+    /// распознаётся в любой позиции argv, в том числе внутри verbatim-операнда,
+    /// пока не встретился разделитель `--`. Ставить до `configure`, если тот
+    /// задаёт свой `value_parser`.
+    pub(crate) fn operator(mut self) -> Self {
+        self.argument = self.argument.value_parser(OperatorOption);
         self
     }
 
@@ -822,6 +980,61 @@ mod tests {
             (parsed.target.as_str(), parsed.text.as_str(), parsed.wait),
             ("-t", "--wait", false)
         );
+    }
+
+    struct Operator {
+        id: String,
+        text: String,
+        force: bool,
+    }
+
+    cli_projection! {
+        OperatorProjection for Operator {
+            id => Field::new(String::new()).input(Input::positional("id", 0, |slot, value| {
+                *slot = value.to_owned();
+                Ok(())
+            })),
+            text => Field::new(String::new()).input(Input::rest("text", "TEXT", 1, |slot, value| {
+                *slot = value.to_owned();
+                Ok(())
+            }).verbatim()),
+            force => Field::new(false).input(Input::flag("force", |slot, _| {
+                *slot = true;
+                Ok(())
+            }).operator()),
+        }
+    }
+
+    fn parse_operator(values: &[&str]) -> Result<Operator, ParseError> {
+        parse(
+            command("leaf", OperatorProjection::arguments()),
+            &args(values),
+            OperatorProjection::from_matches,
+        )
+    }
+
+    /// Операторская опция распознаётся в любой позиции, `--` завершает флаги.
+    #[test]
+    fn operator_option_is_recognised_in_any_position_until_double_dash() {
+        for (values, text, force) in [
+            (&["id", "a", "--force"][..], "a", true),
+            (&["id", "--force", "a"][..], "a", true),
+            (&["--force", "id", "a"][..], "a", true),
+            (&["id", "a", "b", "--force"][..], "a b", true),
+            (&["id", "a"][..], "a", false),
+            (&["id", "a --force"][..], "a --force", false),
+            (&["id", "-h"][..], "-h", false),
+            (&["id", "--", "--force"][..], "--force", false),
+            (&["id", "a", "--", "--force"][..], "a --force", false),
+        ] {
+            let parsed = parse_operator(values).unwrap();
+            assert_eq!(parsed.id, "id", "{values:?}");
+            assert_eq!(
+                (parsed.text.as_str(), parsed.force),
+                (text, force),
+                "{values:?}"
+            );
+        }
     }
 
     #[test]

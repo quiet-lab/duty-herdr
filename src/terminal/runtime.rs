@@ -497,8 +497,20 @@ impl TerminalRuntime {
         self.0.encode_terminal_key(key)
     }
 
-    pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        self.0.try_send_bytes(bytes)
+    pub fn input_gate(&self) -> Arc<crate::pty::input_guard::SyntheticInputGate> {
+        self.0.input_gate()
+    }
+
+    pub fn input_guard_barriers(&self) -> crate::pty::input_guard::InputGuardBarriers {
+        self.0.input_guard_barriers()
+    }
+
+    pub fn try_send_bytes(
+        &self,
+        bytes: Bytes,
+        origin: crate::pty::input_guard::InputOrigin,
+    ) -> Result<(), crate::pty::input_guard::InputEnqueueError> {
+        self.0.try_send_bytes(bytes, origin)
     }
 
     pub(crate) fn validate_input_submission(&self, bytes: &[u8]) -> std::io::Result<()> {
@@ -513,9 +525,10 @@ impl TerminalRuntime {
         echo_text: &str,
         timeout: std::time::Duration,
         retries: u8,
+        origin: crate::pty::input_guard::InputOrigin,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
         self.0
-            .queue_echo_confirmed_submission(text, enter, echo_text, timeout, retries)
+            .queue_echo_confirmed_submission(text, enter, echo_text, timeout, retries, origin)
     }
 
     #[cfg(windows)]
@@ -525,17 +538,26 @@ impl TerminalRuntime {
         enter: Bytes,
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
+        origin: crate::pty::input_guard::InputOrigin,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
         self.0
-            .queue_user_input_submission(text, enter, delay, deadline)
+            .queue_user_input_submission(text, enter, delay, deadline, origin)
     }
 
-    pub fn try_send_paste(&self, text: String) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        self.0.try_send_paste(text)
+    pub fn try_send_paste(
+        &self,
+        text: String,
+        origin: crate::pty::input_guard::InputOrigin,
+    ) -> Result<(), crate::pty::input_guard::InputEnqueueError> {
+        self.0.try_send_paste(text, origin)
     }
 
-    pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {
-        self.0.try_send_focus_event(event)
+    pub fn try_send_focus_event(
+        &self,
+        event: crate::ghostty::FocusEvent,
+        origin: crate::pty::input_guard::InputOrigin,
+    ) -> bool {
+        self.0.try_send_focus_event(event, origin)
     }
 
     pub fn wheel_routing(&self) -> Option<crate::pane::WheelRouting> {

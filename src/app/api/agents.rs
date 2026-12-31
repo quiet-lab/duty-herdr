@@ -138,9 +138,21 @@ impl App {
                 return;
             };
             let response = match completion.recv() {
-                Ok(Ok(())) => encode_success(id, ResponseResult::AgentPrompted { agent }),
+                Ok(Ok(())) => encode_success(
+                    id,
+                    ResponseResult::AgentPrompted {
+                        agent: Some(agent),
+                        queue_status: None,
+                        delivery_id: None,
+                        queue_seq: None,
+                        state_version: None,
+                    },
+                ),
                 Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
                     encode_error(id, "timeout", err.to_string())
+                }
+                Ok(Err(err)) if crate::pty::input_guard::is_guard_cancelled_in_flight(&err) => {
+                    encode_error(id, "input_guard_cancelled_inflight", err.to_string())
                 }
                 Ok(Err(err)) if is_agent_prompt_lost(&err) => {
                     encode_error(id, "agent_prompt_lost", err.to_string())
@@ -199,7 +211,23 @@ impl App {
         let Some(terminal) = self.state.terminals.get(&terminal_id) else {
             return Err(agent_not_found(id, &params.target));
         };
-        if terminal.state == crate::detect::AgentState::Blocked {
+        let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
+            return Err(agent_not_found(id, &params.target));
+        };
+        let force = params.force == Some(true);
+        let input_guard_active = !force
+            && (self
+                .public_pane_id(resolved.ws_idx, resolved.pane_id)
+                .is_some_and(|pane_id| self.input_guard_hub.synthetic_input_blocked(&pane_id))
+                || runtime.input_gate().is_closed());
+        if input_guard_active {
+            return Err(encode_error(
+                id,
+                "input_guard_active",
+                "synthetic input is blocked by the active input guard",
+            ));
+        }
+        if !force && terminal.state == crate::detect::AgentState::Blocked {
             return Err(encode_error(
                 id,
                 "agent_blocked",
@@ -215,9 +243,6 @@ impl App {
         if terminal.managed_agent_launch_pending() {
             return Err(agent_not_ready(id, &params.target));
         }
-        let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
-            return Err(agent_not_found(id, &params.target));
-        };
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return Err(encode_error(
                 id,
@@ -267,20 +292,21 @@ impl App {
             .wait
             .as_ref()
             .and_then(|wait| wait.submission_deadline);
+        let (mut text, enter) =
+            crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
         if expected_agent == crate::detect::Agent::GithubCopilot {
             // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
+            // Keep focus and text in one accepted command so the guard cannot close between them.
             let focus = match crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained) {
                 Ok(focus) => focus,
                 Err(err) => {
                     return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
                 }
             };
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(focus)) {
-                return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
-            }
+            let mut prefixed = focus;
+            prefixed.extend_from_slice(&text);
+            text = prefixed;
         }
-        let (text, enter) =
-            crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
         #[cfg(windows)]
         let text = if expected_agent == crate::detect::Agent::Codex {
             let mut text = text;
@@ -289,6 +315,7 @@ impl App {
         } else {
             text
         };
+        let origin = prompt_input_origin(&id, params.force == Some(true));
         #[cfg(unix)]
         let queued = runtime.queue_echo_confirmed_submission(
             Bytes::from(text),
@@ -296,6 +323,7 @@ impl App {
             &params.text,
             AGENT_PROMPT_ECHO_TIMEOUT,
             AGENT_PROMPT_ECHO_RETRIES,
+            origin.clone(),
         );
         #[cfg(windows)]
         let queued = runtime.queue_user_input_submission(
@@ -303,9 +331,9 @@ impl App {
             Bytes::from(enter),
             AGENT_PROMPT_SUBMIT_DELAY,
             submit_deadline,
+            origin,
         );
-        let completion = queued
-            .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.to_string()))?;
+        let completion = queued.map_err(|err| encode_agent_submission_error(id.clone(), err))?;
         Ok((id, agent, completion))
     }
 
@@ -459,11 +487,57 @@ impl App {
             }
         };
         let bytes: Vec<u8> = encoded.into_iter().flatten().collect();
-        if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
-            return encode_error(id, "agent_send_keys_failed", err.to_string());
+        if let Err(err) = runtime.try_send_bytes(
+            Bytes::from(bytes),
+            crate::pty::input_guard::InputOrigin::Synthetic,
+        ) {
+            use crate::pty::input_guard::InputEnqueueError;
+            return match err {
+                InputEnqueueError::GuardRejectedBeforeEnqueue => encode_error(
+                    id,
+                    "input_guard_active",
+                    "synthetic input is blocked by the active input guard",
+                ),
+                InputEnqueueError::Full(_) => {
+                    encode_error(id, "pty_input_queue_full", "pty input queue is full")
+                }
+                InputEnqueueError::Closed(_) => {
+                    encode_error(id, "agent_send_keys_failed", "pty actor closed")
+                }
+            };
         }
 
         encode_success(id, ResponseResult::Ok {})
+    }
+}
+
+fn prompt_input_origin(id: &str, force: bool) -> crate::pty::input_guard::InputOrigin {
+    if force {
+        tracing::warn!(
+            audit_id = id,
+            "forcing raw agent prompt past input guard and blocked state"
+        );
+        crate::pty::input_guard::InputOrigin::SyntheticForce {
+            audit_id: id.to_owned(),
+        }
+    } else {
+        crate::pty::input_guard::InputOrigin::Synthetic
+    }
+}
+
+fn encode_agent_submission_error(id: String, err: std::io::Error) -> String {
+    if crate::pty::input_guard::is_guard_rejected_before_enqueue(&err) {
+        encode_error(
+            id,
+            "input_guard_active",
+            "synthetic input is blocked by the active input guard",
+        )
+    } else if err.kind() == std::io::ErrorKind::WouldBlock {
+        encode_error(id, "pty_input_queue_full", err.to_string())
+    } else if crate::pty::input_guard::is_guard_cancelled_in_flight(&err) {
+        encode_error(id, "input_guard_cancelled_inflight", err.to_string())
+    } else {
+        encode_error(id, "agent_prompt_failed", err.to_string())
     }
 }
 
@@ -562,6 +636,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -699,6 +774,7 @@ mod tests {
                 target: public_pane_id,
                 text: "A != B".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -715,7 +791,10 @@ mod tests {
         let ResponseResult::AgentPrompted { agent, .. } = success.result else {
             panic!("expected prompted response");
         };
-        assert_eq!(agent.name.as_deref(), Some("reviewer"));
+        assert_eq!(
+            agent.as_ref().and_then(|agent| agent.name.as_deref()),
+            Some("reviewer")
+        );
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
         assert!(rx.try_recv().is_err());
 
@@ -729,6 +808,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -740,6 +820,13 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("raw prompt responds after the echo");
         let raw: SuccessResponse = serde_json::from_str(&raw).unwrap();
+        let raw_wire = serde_json::to_value(&raw).unwrap();
+        for key in ["queue_status", "delivery_id", "queue_seq", "state_version"] {
+            assert!(
+                raw_wire["result"].get(key).is_none(),
+                "raw prompt unexpectedly contains {key}"
+            );
+        }
         assert!(matches!(raw.result, ResponseResult::AgentPrompted { .. }));
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
 
@@ -750,6 +837,7 @@ mod tests {
                 target: "opencode".into(),
                 text: "wrong target".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&rejected).unwrap();
@@ -772,6 +860,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: text.into(),
                 wait: None,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -816,6 +905,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "never shown".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         for _ in 0..2 {
@@ -847,6 +937,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "review it".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -894,6 +985,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "hello".into(),
                 wait: None,
+                ..Default::default()
             },
         );
 
@@ -928,6 +1020,7 @@ mod tests {
                     target: target.into(),
                     text: text.into(),
                     wait: None,
+                    ..Default::default()
                 },
             );
 
@@ -961,6 +1054,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "unrelated prompt".into(),
                 wait: None,
+                ..Default::default()
             },
         );
 
@@ -972,6 +1066,66 @@ mod tests {
                 .is_err(),
             "blocked prompt wrote or scheduled terminal input"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_guard_precedes_blocked_and_accepts_no_copilot_prefix() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::GithubCopilot), AgentState::Blocked);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.input_gate().update(|inner| inner.closed = true);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req",
+            AgentPromptParams {
+                target: "reviewer".into(),
+                text: "unrelated prompt".into(),
+                wait: None,
+                ..Default::default()
+            },
+        );
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "input_guard_active");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_prompt_force_bypasses_guard_with_audited_origin() {
+        let (mut app, pane_id) = prompted_agent_test_app(Agent::GithubCopilot);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.input_gate().update(|inner| inner.closed = true);
+        app.state.insert_test_runtime(pane_id, runtime);
+        let response_rx = start_deferred_agent_prompt(
+            &mut app,
+            "force-audit",
+            AgentPromptParams {
+                target: "reviewer".into(),
+                text: "forced prompt".into(),
+                wait: None,
+                force: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            next_pane_input(&mut rx).await,
+            Some(Bytes::from_static(b"\x1b[Iforced prompt"))
+        );
+        echo_on_pane(&app, pane_id, b"> forced prompt");
+        let response = response_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(
+            success.result,
+            ResponseResult::AgentPrompted { .. }
+        ));
     }
 
     #[cfg(unix)]
@@ -992,16 +1146,14 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         assert_eq!(
             next_pane_input(&mut rx).await,
-            Some(Bytes::from_static(b"\x1b[I"))
+            Some(Bytes::from_static(b"\x1b[I\x1b[200~A != B\x1b[201~"))
         );
-        assert_eq!(
-            next_pane_input(&mut rx).await,
-            Some(Bytes::from_static(b"\x1b[200~A != B\x1b[201~"))
-        );
+        assert!(rx.try_recv().is_err(), "focus and text use one command");
         echo_on_pane(&app, pane_id, b"> A != B");
         let response = response_rx
             .recv_timeout(Duration::from_secs(1))
@@ -1078,6 +1230,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();

@@ -1182,7 +1182,10 @@ impl HeadlessServer {
                 };
                 if let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) {
                     let payload = paste_payload_for_runtime(runtime, &path);
-                    if let Err(err) = runtime.try_send_bytes(Bytes::from(payload)) {
+                    if let Err(err) = runtime.try_send_bytes(
+                        Bytes::from(payload),
+                        crate::pty::input_guard::InputOrigin::UserAttach,
+                    ) {
                         warn!(client_id, terminal_id = %terminal_id, err = %err, "terminal attach clipboard image paste failed");
                     }
                 }

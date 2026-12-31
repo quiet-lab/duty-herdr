@@ -164,7 +164,10 @@ fn apply_scroll(
                 ));
             };
             runtime
-                .try_send_bytes(Bytes::from(bytes))
+                .try_send_bytes(
+                    Bytes::from(bytes),
+                    crate::pty::input_guard::InputOrigin::UserAttach,
+                )
                 .map_err(|err| format!("terminal attach mouse wheel input failed: {err}"))?;
         }
         Some(crate::pane::WheelRouting::AlternateScroll) => {
@@ -173,7 +176,10 @@ fn apply_scroll(
                 return Ok(());
             };
             runtime
-                .try_send_bytes(Bytes::from(bytes))
+                .try_send_bytes(
+                    Bytes::from(bytes),
+                    crate::pty::input_guard::InputOrigin::UserAttach,
+                )
                 .map_err(|err| format!("terminal attach alternate scroll input failed: {err}"))?;
         }
         Some(crate::pane::WheelRouting::HostScroll) | None => match direction {
@@ -191,11 +197,17 @@ pub(super) fn apply_terminal_attach_input(
     runtime.scroll_reset();
     if let Some(text) = crate::raw_input::complete_text_bracketed_paste(&data) {
         runtime
-            .try_send_paste(text.to_owned())
+            .try_send_paste(
+                text.to_owned(),
+                crate::pty::input_guard::InputOrigin::UserAttach,
+            )
             .map_err(|err| format!("terminal attach paste failed: {err}"))
     } else {
         runtime
-            .try_send_bytes(Bytes::from(data))
+            .try_send_bytes(
+                Bytes::from(data),
+                crate::pty::input_guard::InputOrigin::UserAttach,
+            )
             .map_err(|err| format!("terminal attach input failed: {err}"))
     }
 }
@@ -295,7 +307,10 @@ pub(super) fn apply_client_terminal_input_events(
                     runtime.scroll_reset();
                 }
                 runtime
-                    .try_send_bytes(Bytes::from(bytes))
+                    .try_send_bytes(
+                        Bytes::from(bytes),
+                        crate::pty::input_guard::InputOrigin::UserAttach,
+                    )
                     .map_err(|err| format!("targeted pane mouse input failed: {err}"))?;
             }
             continue;
@@ -327,7 +342,10 @@ pub(super) fn apply_client_terminal_input_events(
                 let bytes = runtime.encode_terminal_key(key);
                 if !bytes.is_empty() {
                     runtime
-                        .try_send_bytes(Bytes::from(bytes))
+                        .try_send_bytes(
+                            Bytes::from(bytes),
+                            crate::pty::input_guard::InputOrigin::UserAttach,
+                        )
                         .map_err(|err| format!("targeted pane key input failed: {err}"))?;
                     *keyboard_forwarded |= key_event.kind != KeyEventKind::Release;
                 }
@@ -335,14 +353,17 @@ pub(super) fn apply_client_terminal_input_events(
             crate::raw_input::RawInputEvent::Text(text) => {
                 runtime.scroll_reset();
                 runtime
-                    .try_send_bytes(Bytes::copy_from_slice(text.as_str().as_bytes()))
+                    .try_send_bytes(
+                        Bytes::copy_from_slice(text.as_str().as_bytes()),
+                        crate::pty::input_guard::InputOrigin::UserAttach,
+                    )
                     .map_err(|err| format!("targeted pane text input failed: {err}"))?;
                 *keyboard_forwarded |= !text.as_str().is_empty();
             }
             crate::raw_input::RawInputEvent::Paste(text) => {
                 runtime.scroll_reset();
                 runtime
-                    .try_send_paste(text)
+                    .try_send_paste(text, crate::pty::input_guard::InputOrigin::UserAttach)
                     .map_err(|err| format!("targeted pane paste failed: {err}"))?;
             }
             crate::raw_input::RawInputEvent::Mouse(_)
