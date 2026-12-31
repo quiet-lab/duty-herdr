@@ -149,6 +149,76 @@ fn agent_projection_queue_delivery_metadata_and_force() {
     ));
 }
 
+/// D1: `--force` (и флаги доставки) распознаются в любой позиции argv,
+/// литерал `--force` в тексте отправляется только через `--`.
+#[test]
+fn agent_prompt_force_and_delivery_flags_are_position_independent() {
+    for args in [
+        vec!["prompt", "w1:p1", "Q", "--force"],
+        vec!["prompt", "w1:p1", "--force", "Q"],
+        vec!["prompt", "--force", "w1:p1", "Q"],
+    ] {
+        assert_eq!(
+            params(&args),
+            serde_json::json!({"target":"w1:p1", "text":"Q", "force":true}),
+            "{args:?}"
+        );
+    }
+    // `--` завершает разбор флагов: литерал уходит в текст.
+    assert_eq!(
+        params(&["prompt", "w1:p1", "--", "--force"]),
+        serde_json::json!({"target":"w1:p1", "text":"--force"})
+    );
+    // У `prompt` текст — один позиционный слот: лишний токен после `--`
+    // не должен молча стать флагом.
+    assert!(matches!(
+        parse(&["prompt", "w1:p1", "Q", "--", "--force"]),
+        Err(ParseError::Usage(message)) if message.contains("--force")
+    ));
+    // Токен, содержащий `--force` внутри, остаётся текстом.
+    assert_eq!(
+        params(&["prompt", "w1:p1", "Q --force"]),
+        serde_json::json!({"target":"w1:p1", "text":"Q --force"})
+    );
+    // Флаги доставки тоже не должны молча поглощаться текстом.
+    for args in [
+        vec![
+            "prompt",
+            "w1:p1",
+            "Q",
+            "--queue",
+            "--delivery-id",
+            "d1",
+            "--metadata",
+            "source=cli",
+        ],
+        vec![
+            "prompt",
+            "w1:p1",
+            "--queue",
+            "--delivery-id",
+            "d1",
+            "--metadata",
+            "source=cli",
+            "Q",
+        ],
+    ] {
+        assert_eq!(
+            params(&args),
+            serde_json::json!({
+                "target":"w1:p1", "text":"Q", "queue":true,
+                "delivery_id":"d1", "metadata":{"source":"cli"}
+            }),
+            "{args:?}"
+        );
+    }
+    // У `agent send-keys` флага `--force` нет: токен остаётся клавишей.
+    assert_eq!(
+        params(&["send-keys", "w1:p1", "enter", "--force"]),
+        serde_json::json!({"target":"w1:p1", "keys":["enter", "--force"]})
+    );
+}
+
 #[test]
 fn agent_projection_raw_vectors_and_start_defaults() {
     assert_eq!(

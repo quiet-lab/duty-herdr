@@ -1050,6 +1050,66 @@ mod tests {
         }
     }
 
+    /// D1: операторский `--force` обязан распознаваться в любой позиции argv,
+    /// а литерал `--force` в тексте отправляется только через `--`.
+    #[test]
+    fn pane_projection_force_flag_is_position_independent_and_escaped_by_double_dash() {
+        for (name, field) in [
+            ("send-text", "text"),
+            ("send-keys", "keys"),
+            ("run", "text"),
+        ] {
+            // Ожидаемый текст: для `rest`-операнда слова склеиваются пробелом,
+            // для `send-keys` каждый токен остаётся отдельной клавишей.
+            let expected = |words: &[&str]| {
+                if field == "keys" {
+                    serde_json::json!(words)
+                } else {
+                    serde_json::json!(words.join(" "))
+                }
+            };
+            for (values, words) in [
+                (&["--force", "w2:p1", "Q"][..], &["Q"][..]),
+                (&["w2:p1", "--force", "Q"][..], &["Q"][..]),
+                (&["w2:p1", "Q", "--force"][..], &["Q"][..]),
+                (&["w2:p1", "Q", "tail", "--force"][..], &["Q", "tail"][..]),
+            ] {
+                let json = serde_json::to_value(request(name, values).unwrap()).unwrap();
+                assert_eq!(json["params"]["force"], true, "{name} {values:?}: {json}");
+                assert_eq!(
+                    json["params"][field],
+                    expected(words),
+                    "{name} {values:?}: {json}"
+                );
+            }
+            // Без флага гейт не обходится: `force` в запросе отсутствует.
+            let json = serde_json::to_value(request(name, &["w2:p1", "Q"]).unwrap()).unwrap();
+            assert!(json["params"].get("force").is_none(), "{name}: {json}");
+            // Текст, содержащий `--force` внутри одного токена, остаётся текстом.
+            let json =
+                serde_json::to_value(request(name, &["w2:p1", "ZZ --force"]).unwrap()).unwrap();
+            assert!(json["params"].get("force").is_none(), "{name}: {json}");
+            assert_eq!(
+                json["params"][field],
+                expected(&["ZZ --force"]),
+                "{name}: {json}"
+            );
+            // `--` завершает разбор флагов: литерал `--force` уходит в панель.
+            for (values, words) in [
+                (&["w2:p1", "--", "--force"][..], &["--force"][..]),
+                (&["w2:p1", "Q", "--", "--force"][..], &["Q", "--force"][..]),
+            ] {
+                let json = serde_json::to_value(request(name, values).unwrap()).unwrap();
+                assert!(json["params"].get("force").is_none(), "{name}: {json}");
+                assert_eq!(
+                    json["params"][field],
+                    expected(words),
+                    "{name} {values:?}: {json}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn pane_projection_resume_presence_and_metadata_patches() {
         for name in ["report-agent", "report-agent-session"] {

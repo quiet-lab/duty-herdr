@@ -177,6 +177,7 @@ pub(crate) fn force() -> Input<Option<bool>> {
         *slot = Some(true);
         Ok(())
     })
+    .operator()
     .help("Bypass the input guard and blocked-agent check with an audited synthetic write")
 }
 
@@ -185,6 +186,7 @@ pub(crate) fn queue() -> Input<Option<bool>> {
         *slot = Some(true);
         Ok(())
     })
+    .operator()
     .configure(|arg| arg.requires("delivery-id"))
     .help("Durably enqueue the prompt without writing bytes to the PTY")
 }
@@ -194,6 +196,7 @@ pub(crate) fn delivery_id() -> Input<Option<String>> {
         *slot = Some(value.to_owned());
         Ok(())
     })
+    .operator()
     .help("Idempotency key for --queue")
 }
 
@@ -203,6 +206,7 @@ pub(crate) fn metadata() -> Input<Option<BTreeMap<String, String>>> {
         slot.get_or_insert_with(BTreeMap::new).insert(key, value);
         Ok(())
     })
+    .operator()
     .help("Attach string metadata to a queued prompt; repeat for more fields")
 }
 

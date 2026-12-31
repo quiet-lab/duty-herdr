@@ -182,6 +182,7 @@ pub(crate) fn force() -> Input<Option<bool>> {
         *slot = Some(true);
         Ok(())
     })
+    .operator()
     .help("Bypass the input guard with an audited synthetic write")
 }
 

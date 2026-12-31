@@ -251,3 +251,147 @@ fn operator_status_release_and_clear_preserve_live_owner_safety() {
     .success());
     cleanup_spawned_herdr(herdr, base);
 }
+
+const FORCE_POSITION_GUARD_SCRIPT: &str = r#"
+import json, os, socket, sys, time
+socket_path, pane_id, marker = sys.argv[1:]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.connect(socket_path)
+    request = {"id": "hold", "method": "pane.input_guard.acquire", "params": {
+        "pane_id": pane_id, "scope_key": "scope", "question_id": "held",
+        "guard_id": "held-guard", "owner_pid": os.getpid(), "question_token": "held-token"
+    }}
+    client.sendall((json.dumps(request) + "\n").encode())
+    response = b""
+    while not response.endswith(b"\n"):
+        response += client.recv(65536)
+    assert json.loads(response)["result"]["state"] == "active"
+with open(marker, "w") as output:
+    output.write(str(os.getpid()))
+time.sleep(30)
+"#;
+
+/// D1: операторский `--force` обязан обходить гейт в любой позиции argv и
+/// аудироваться, а `--` — отправлять литерал `--force` без обхода гейта.
+#[test]
+fn cli_force_flag_after_positionals_bypasses_guard_and_audits() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+    let script = base.join("hold_guard.py");
+    let marker = base.join("guard-held");
+    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+
+    let created = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--cwd", base.to_str().unwrap()],
+    );
+    let guarded_pane = created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--cwd", base.to_str().unwrap()],
+    );
+    let free_pane = other["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    fs::write(&script, FORCE_POSITION_GUARD_SCRIPT).unwrap();
+    let hold: Vec<&str> = vec![
+        "pane",
+        "run",
+        &guarded_pane,
+        "python3",
+        script.to_str().unwrap(),
+        socket_path.to_str().unwrap(),
+        &guarded_pane,
+        marker.to_str().unwrap(),
+    ];
+    assert!(run_cli(&socket_path, &hold).status.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(marker.exists());
+
+    // Без флага гейт держит и в PTY не попадает ни байта.
+    for args in [
+        vec!["pane", "send-text", &guarded_pane, "BLOCKED-TEXT"],
+        vec!["pane", "send-keys", &guarded_pane, "enter"],
+        vec!["pane", "run", &guarded_pane, "BLOCKED-RUN"],
+    ] {
+        let blocked = run_cli(&socket_path, &args);
+        assert!(!blocked.status.success(), "{args:?}");
+        let blocked: serde_json::Value = serde_json::from_slice(&blocked.stderr).unwrap();
+        assert_eq!(blocked["error"]["code"], "input_guard_active", "{args:?}");
+    }
+    assert!(!pane_read_recent_contains(
+        &socket_path,
+        &guarded_pane,
+        "BLOCKED"
+    ));
+
+    // `--` не обходит гейт: литерал `--force` остаётся текстом.
+    let escaped: Vec<&str> = vec!["pane", "send-text", &guarded_pane, "--", "--force"];
+    let blocked = run_cli(&socket_path, &escaped);
+    assert!(!blocked.status.success());
+    let blocked: serde_json::Value = serde_json::from_slice(&blocked.stderr).unwrap();
+    assert_eq!(blocked["error"]["code"], "input_guard_active");
+
+    // `--force` в любой позиции обходит гейт.
+    for args in [
+        vec!["pane", "send-text", &guarded_pane, "FORCED-TEXT", "--force"],
+        vec!["pane", "send-text", "--force", &guarded_pane, "FORCED-TEXT"],
+        vec!["pane", "send-keys", &guarded_pane, "enter", "--force"],
+        vec!["pane", "send-keys", "--force", &guarded_pane, "enter"],
+        vec!["pane", "run", &guarded_pane, "FORCED-RUN", "--force"],
+        vec!["pane", "run", "--force", &guarded_pane, "FORCED-RUN"],
+    ] {
+        let forced = run_cli(&socket_path, &args);
+        assert!(
+            forced.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&forced.stderr)
+        );
+    }
+
+    // Каждый обход аудируется в логе изолированного сервера.
+    let log_path = config_home.join(app_dir_name()).join("herdr-server.log");
+    let audited = wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        fs::read_to_string(&log_path)
+            .map(|log| {
+                log.matches("forcing pane input past the input guard")
+                    .count()
+                    >= 6
+            })
+            .unwrap_or(false)
+    });
+    assert!(audited, "аудит --force не найден в {}", log_path.display());
+
+    // На незащищённой панели текст доходит ровно как "Q", без литерала `--force`.
+    let plain: Vec<&str> = vec!["pane", "send-text", &free_pane, "Q", "--force"];
+    assert!(run_cli(&socket_path, &plain).status.success());
+    let read = run_cli(
+        &socket_path,
+        &["pane", "read", &free_pane, "--source", "recent"],
+    );
+    let screen = String::from_utf8_lossy(&read.stdout).to_string();
+    assert!(screen.contains('Q'), "{screen}");
+    assert!(!screen.contains("--force"), "{screen}");
+
+    // `--` отправляет литерал `--force`.
+    let literal: Vec<&str> = vec!["pane", "send-text", &free_pane, "--", "--force"];
+    assert!(run_cli(&socket_path, &literal).status.success());
+    assert!(pane_read_recent_contains(
+        &socket_path,
+        &free_pane,
+        "--force"
+    ));
+
+    cleanup_spawned_herdr(herdr, base);
+}

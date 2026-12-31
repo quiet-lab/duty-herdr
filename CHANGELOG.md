@@ -9,7 +9,7 @@
 - Pi integration v11 pumps the prompt outbox in TUI sessions.
 
 ### Changed
-- `pane send-text`, `pane send-keys`, `pane run` and `agent prompt` accept `--force` to bypass the input guard, and the blocked-agent check for prompts, with an audited synthetic write.
+- `pane send-text`, `pane send-keys`, `pane run` and `agent prompt` accept `--force` to bypass the input guard, and the blocked-agent check for prompts, with an audited synthetic write. `--force` and the prompt delivery flags are recognised in any argument position; `--` ends flag parsing, so text that must contain a literal `--force` is sent as `herdr pane send-text <PANE_ID> -- --force`.
 
 ## [0.9.5] - 2026-10-14
 
